@@ -283,76 +283,6 @@ fn find_league() -> str needs { std.sys.Env, std.sys.Fs } {
     usual
 }
 
-/// Loads every skin, animation and effect of champions `from..to` and lists what fails.
-fn check_all(mut u: Ui, mut s: Scene, from: u64, to: u64, deep: bool) -> str needs { Win } {
-    let out = ""
-    let (skins, clips, effects, bad): (u64, u64, u64, u64) = (0, 0, 0, 0)
-    let missing: u64 = 0
-    let forms: u64 = 0
-    let real: u64 = 0
-    let imitated: u64 = 0
-    let staged: u64 = 0
-    let spells: u64 = 0
-    for i in from..std.num.min(to, u.champs.len()) {
-        let alias = u.champs[i].alias.clone()
-        let bodies: Vec<str> = [alias.clone()]
-        for e in s.extras_of(alias) { bodies.push(e.clone()) }
-        let seen: Set<u64> = []
-        for k in 0..u.champs[i].skins.len() {
-            let id = u.champs[i].skins[k].id
-            for b in bodies {
-                if !(b == alias) && !deep { continue }
-                let why = ""
-                s.load(alias, std.text.ascii_lower_str(b), id % 1000) catch { Bad { why: w } => why = w }
-                if why.len() > 0 { if b == alias || !why.starts_with("Missing file") { bad += 1; out.push("$id $b: $why\n") }; continue }
-                skins += 1
-                for r in s.mats { if r.real is .None { imitated += 1 } else { real += 1 } }
-                if deep {
-                    for m in 0..s.motions.len() {
-                        let f = s.motions[m].file
-                        if !seen.insert(f) { continue }
-                        clips += 1
-                        let d = s.fetch(f) catch { Bad { why: w } => { bad += 1; out.push("$id $b clip ${s.motions[m].name}: $w\n"); continue } }
-                        let c = load_anm(d) catch { Bad { why: w } => { bad += 1; out.push("$id $b clip ${s.motions[m].name}: $w\n"); continue } }
-                        if c.length <= 0.0 { bad += 1; out.push("$id $b clip ${s.motions[m].name}: empty\n") }
-                    }
-                    let eye = Eye { pos: v3(0.0, 100.0, 500.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), front: v3(0.0, 0.0, -1.0) }
-                    let v: Vec<f32> = []
-                    let w: Vec<Draw> = []
-                    for f in 0..s.forms.len() { forms += 1; s.switch_form(f); for _n in 0..3u64 { s.advance(0.1) } }
-                    // Every attack and spell, played to its end with what it launches.
-                    for m in 0..s.motions.len() {
-                        if spell_slot(s.motions[m].lower) < 0 { continue }
-                        spells += 1
-                        s.play(m.to_i32())
-                        if s.acts.len() == 0 { continue }
-                        staged += 1
-                        let laps = (s.length() * 10.0).to_u64() + 1
-                        for _n in 0..laps { s.advance(0.1) }
-                        v.clear()
-                        w.clear()
-                        for q in 0..s.systems.len() { s.systems[q].build(0, eye, mut v, mut w) }
-                        for x in v { if x != x { bad += 1; out.push("$id $b spell ${s.motions[m].name}: not a number\n"); break } }
-                    }
-                    for e in 0..s.effects.len() {
-                        if !seen.insert(s.effects[e].hash.to_u64()) { continue }
-                        effects += 1
-                        s.solo_effect(e.to_i32())
-                        for _n in 0..6u64 { s.advance(0.1) }
-                        v.clear()
-                        w.clear()
-                        for q in 0..s.systems.len() { s.systems[q].build(0, eye, mut v, mut w) }
-                        for x in v { if x != x { bad += 1; out.push("$id $b effect ${s.effects[e].name}: not a number\n"); break } }
-                    }
-                }
-                if s.missing > 0 { missing += s.missing.to_u64(); out.push("$id $b: ${s.missing} missing images or meshes\n") }
-            }
-        }
-    }
-    s.clear()
-    "loaded $skins clips $clips effects $effects failed $bad missing $missing forms $forms real $real imitated $imitated spells $spells staged $staged\n$out"
-}
-
 /// Opens every mod in the library, or the files named in `only`, and tries all their animations and effects.
 fn check_mods(mut u: Ui, mut s: Scene, only: str) -> str needs { Win } {
     let out = ""
@@ -428,8 +358,7 @@ pub fn main() -> u8 {
 
 fn run() -> u8 needs { Win, std.sys.Env, std.sys.Fs } {
     let shot = arg("--shot")
-    let check = arg("--check")
-    let quiet = shot.len() > 0 || check.len() > 0 || arg("--bench").len() > 0 || arg("--list").len() > 0 || arg("--mods").len() > 0
+    let quiet = shot.len() > 0 || arg("--bench").len() > 0 || arg("--list").len() > 0 || arg("--mods").len() > 0
     if Win.init(if quiet { 1 } else { 0 }) != 0 { return 1 }
     let p = Paint { v: [], glyphs: Vec.filled(3 * GLYPHS * 7, 0.0), k: Win.scale(), clip: Box4 { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
     let _ = Win.font(mut p.glyphs)
@@ -437,13 +366,6 @@ fn run() -> u8 needs { Win, std.sys.Env, std.sys.Fs } {
     let s = Scene.new(find_league())
     u.champs = load_catalog(s.root, "default") catch { Bad { why } => { u.note = "$why. Start with --league \"path to League of Legends\"."; [] } }
     u.filter()
-    if check.len() > 0 {
-        let from = std.num.parse_u64(arg("--from")) ?? 0
-        let to = std.num.parse_u64(arg("--to")) ?? 1000
-        let r = check_all(mut u, mut s, from, to, arg("--deep") == "1")
-        std.sys.write_text(check, r) catch { _ => () }
-        return 0
-    }
     u.local = arg("--magnolia")
     if arg("--mods").len() > 0 { let r = check_mods(mut u, mut s, arg("--files")); std.sys.write_text(arg("--mods"), r) catch { _ => () }; return 0 }
     Win.packs(arg("--skins"))

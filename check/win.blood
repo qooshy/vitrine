@@ -1,0 +1,146 @@
+namespace vitrine
+
+// Takes the place of `src/win.blood` in the checker. The app reaches the screen only
+// through `Win`, so a stand-in here sees everything a skin would put on it.
+
+/// One input event from the native window.
+@repr(C) @derive(Copy)
+pub struct Event {
+    kind: i32
+    x: i32
+    y: i32
+    a: i32
+}
+
+/// The same operations as the native layer has.
+pub service Win {
+    fn init(hidden: i32) -> i32
+    fn title(s: [u8])
+    fn wait(ms: i32)
+    fn poll(mut e: Event) -> i32
+    fn width() -> f32
+    fn height() -> f32
+    fn scale() -> f32
+    fn visible() -> i32
+    fn time() -> f64
+    fn uptime() -> f64
+    fn open(path: [u8]) -> i64
+    fn exists(path: [u8]) -> i32
+    fn local(mut into: [u8]) -> std.ffi.CSize
+    fn dropped(mut into: [u8]) -> std.ffi.CSize
+    fn ask_mod(english: u32) -> i32
+    fn packs(folder: [u8])
+    fn packs_name(mut into: [u8]) -> std.ffi.CSize
+    fn packs_ask(english: u32) -> i32
+    fn pack(id: u32, open: i32) -> i32
+    fn read(at: u64, mut into: [u8]) -> i64
+    fn close()
+    fn names(mut into: [u8]) -> std.ffi.CSize
+    fn tex(w: u32, h: u32, fmt: u32, mips: u32, off: [u32], d: [u8]) -> u32
+    fn buf(index: u32, d: [u8]) -> u32
+    fn free(tex: u32, buf: u32)
+    fn flush()
+    fn backdrop(color: u32)
+    fn begin(frame: [f32])
+    fn bones(rows: [f32])
+    fn model(vb: u32, stride: u32, ib: u32, first: u32, count: u32, base: u32, tex: u32, gloss: u32)
+    fn shine(lit: u32, map: u32, c: [f32])
+    fn probe(tex: u32, bright: f32)
+    fn mat(p: [u32], c: [f32])
+    fn shader(pixel: u32, code: [u8]) -> u32
+    fn real(p: [u32], c: [f32])
+    fn bloom()
+    fn cube(w: u32, fmt: u32, mips: u32, d: [u8]) -> u32
+    fn grid()
+    fn quads(v: [f32])
+    fn fx(p: [u32], c: [f32])
+    fn ui(v: [u8])
+    fn ready()
+    fn present()
+    fn shot(path: [u8]) -> i32
+    fn font(mut m: [f32]) -> i32
+}
+
+/// Files, read by the app's own native code.
+pub extern service Disk {
+    fn open(path: [u8]) -> i64 = "vt_open"
+    fn exists(path: [u8]) -> i32 = "vt_exists"
+    fn local(mut into: [u8]) -> std.ffi.CSize = "vt_local"
+    fn read(at: u64, mut into: [u8]) -> i64 = "vt_read"
+    fn close() = "vt_close"
+    fn names(mut into: [u8]) -> std.ffi.CSize = "vt_names"
+    fn time() -> f64 = "vt_time"
+    fn share(name: [u8]) = "ck_share"
+    fn next() -> u32 = "ck_next"
+    fn spawn(args: [u8]) -> i32 = "ck_spawn"
+    fn failed() -> u32 = "ck_failed"
+    fn cores() -> u32 = "ck_cores"
+    fn match_on() -> i32 = "ck_match"
+    fn sleep(ms: u32) = "ck_sleep"
+    fn cpu() -> f64 = "ck_cpu"
+    fn say(s: [u8]) = "ck_say"
+    fn branches(mut into: [u8]) -> std.ffi.CSize = "ck_branches"
+}
+
+/// What reached the screen since the last look: one running fingerprint per kind.
+@derive(Copy)
+pub struct Seen { shape: u64, image: u64, body: u64, mats: u64, fx: u64, ui: u64, wrong: bool }
+pub const FRESH: Seen = Seen { shape: 1, image: 1, body: 1, mats: 1, fx: 1, ui: 1, wrong: false }
+
+pub fn mix(h: u64, x: u64) -> u64 { let y = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15); y ^ (y >> 29) }
+/// All kinds of "not a number" count as one, and so do both zeros: which kind comes out is the compiler's choice.
+pub fn mix_f(h: u64, v: [f32]) -> u64 { let y = mix(h, v.len()); for x in v { y = mix(y, if x != x { 0x7fc0_0000 } else if x == 0.0 { 0 } else { x.to_bits().to_u64() }) }; y }
+pub fn mix_u(h: u64, v: [u32]) -> u64 { let y = mix(h, v.len()); for x in v { y = mix(y, x.to_u64()) }; y }
+pub fn bytes(d: [u8]) -> u64 { std.hash.xxh64(d, 0) }
+/// A handle that names its content, so it is the same in every run and never 0.
+fn handle(h: u64) -> u32 { (h & 0x7fff_ffff).to_u32() | 1 }
+pub fn bad(v: [f32]) -> bool { for x in v { if x != x { return true } }; false }
+
+/// Draws nothing and remembers all of it.
+pub layer Recorder(tape: std.sync.Shared<std.sync.Mutex<Seen>>): Win needs { Disk } {
+    fn init(hidden: i32) -> i32 { 0 }
+    fn title(s: [u8]) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.ui = mix(t.ui, bytes(s)) }) }
+    fn wait(ms: i32) {  }
+    fn poll(mut e: Event) -> i32 { 0 }
+    fn width() -> f32 { 1600.0 }
+    fn height() -> f32 { 900.0 }
+    fn scale() -> f32 { 1.0 }
+    fn visible() -> i32 { 1 }
+    fn time() -> f64 { 0.0 }
+    fn uptime() -> f64 { 0.0 }
+    fn open(path: [u8]) -> i64 { Disk.open(path) }
+    fn exists(path: [u8]) -> i32 { Disk.exists(path) }
+    fn local(mut into: [u8]) -> std.ffi.CSize { Disk.local(mut into) }
+    fn dropped(mut into: [u8]) -> std.ffi.CSize { std.ffi.CSize.from_u64(0) }
+    fn ask_mod(english: u32) -> i32 { 0 }
+    fn packs(folder: [u8]) {  }
+    fn packs_name(mut into: [u8]) -> std.ffi.CSize { std.ffi.CSize.from_u64(0) }
+    fn packs_ask(english: u32) -> i32 { 0 }
+    fn pack(id: u32, open: i32) -> i32 { 0 }
+    fn read(at: u64, mut into: [u8]) -> i64 { Disk.read(at, mut into) }
+    fn close() { Disk.close() }
+    fn names(mut into: [u8]) -> std.ffi.CSize { Disk.names(mut into) }
+    fn tex(w: u32, h: u32, fmt: u32, mips: u32, off: [u32], d: [u8]) -> u32 { let h = mix(mix_u(mix(mix(w.to_u64(), h.to_u64()), fmt.to_u64() * 100 + mips.to_u64()), off), bytes(d)); std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.image = mix(t.image, h) }); handle(h) }
+    fn buf(index: u32, d: [u8]) -> u32 { let h = mix(index.to_u64(), bytes(d)); std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.shape = mix(t.shape, h) }); handle(h) }
+    fn free(tex: u32, buf: u32) {  }
+    fn flush() {  }
+    fn backdrop(color: u32) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.body = mix(t.body, color.to_u64()) }) }
+    fn begin(frame: [f32]) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.body = mix_f(t.body, frame) }) }
+    fn bones(rows: [f32]) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.body = mix_f(t.body, rows); if bad(rows) { t.wrong = true } }) }
+    fn model(vb: u32, stride: u32, ib: u32, first: u32, count: u32, base: u32, tex: u32, gloss: u32) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.body = mix_u(t.body, [vb, stride, ib, first, count, base, tex, gloss]) }) }
+    fn shine(lit: u32, map: u32, c: [f32]) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.mats = mix_f(mix_u(t.mats, [lit, map]), c) }) }
+    fn probe(tex: u32, bright: f32) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.mats = mix_f(mix_u(t.mats, [tex]), [bright]) }) }
+    fn mat(p: [u32], c: [f32]) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.mats = mix_f(mix_u(t.mats, p), c); if bad(c) { t.wrong = true } }) }
+    fn shader(pixel: u32, code: [u8]) -> u32 { handle(mix(pixel.to_u64(), bytes(code))) }
+    fn real(p: [u32], c: [f32]) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.mats = mix_f(mix_u(t.mats, p), c); if bad(c) { t.wrong = true } }) }
+    fn bloom() {  }
+    fn cube(w: u32, fmt: u32, mips: u32, d: [u8]) -> u32 { let h = mix(mix(w.to_u64(), fmt.to_u64() * 100 + mips.to_u64()), bytes(d)); std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.image = mix(t.image, h) }); handle(h) }
+    fn grid() {  }
+    fn quads(v: [f32]) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.fx = mix_f(t.fx, v); if bad(v) { t.wrong = true } }) }
+    fn fx(p: [u32], c: [f32]) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.fx = mix_f(mix_u(t.fx, p), c); if bad(c) { t.wrong = true } }) }
+    fn ui(v: [u8]) { std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { t.ui = mix(t.ui, bytes(v)) }) }
+    fn ready() {  }
+    fn present() {  }
+    fn shot(path: [u8]) -> i32 { 0 }
+    fn font(mut m: [f32]) -> i32 { for i in 0..m.len() { m[i] = (i % 7).to_f32() + 4.0 }; 0 }
+}

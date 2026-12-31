@@ -20,7 +20,7 @@ i5-9600K, RTX 4060, 2560x1440 at 240 Hz, patch 16.24, 31 December 2026:
 
 | | |
 |---|---|
-| Exe | one file, about 0.98 MB, no runtime to install |
+| Exe | one file, about 1.1 MB, no runtime to install |
 | Process start to first frame | 0.24 to 0.38 s |
 | Idle, paused or minimised | 0.00% CPU, nothing is drawn |
 | Playing | 2% to 6% of one core |
@@ -30,10 +30,10 @@ Drawing is capped at about 60 frames a second on any display.
 
 ## What was checked
 
-`--check` loads everything without a window. On patch 16.24:
+`check\check.ps1` runs the app's own code on every skin without a window; [CHECKING.md](CHECKING.md) explains how. On patch 16.24:
 
 - 9,328 of 9,328 skins and chromas load.
-- With `--deep 1`: 20,401 model loads including extra bodies, 34,919 animations, 197,481 effects, 12,653 form switches and 225,553 attack and spell animations run without an error, and all 20,655 special materials use the game's own shader. 208,217 of those attacks and spells (92%) launch extra effects; the rest have none that match by record or name. Two animations are empty in the game's own files (Bard `RunIn`, one on ViktorSingularity), and 11116 (Master Yi) names two files the viewer can't find.
+- 20,401 model loads including extra bodies, 12,653 form switches, 225,553 attack and spell animations, and every animation and effect of each. Two animations are empty in the game's own files, and one skin (11116) names 2 files the game doesn't have.
 
 That proves files load and effects run, not that each one looks right. About 130 skins and effects were checked by eye, without a side-by-side against the game.
 
@@ -108,6 +108,6 @@ It looks for the toolchain in `%USERPROFILE%\.blood` (`toolchain\bin`, `llvm\bin
 | `tools/` | Python scripts behind `names.zst` (clip names, from CommunityDragon's public hash lists, which state no licence) |
 | `tools/icon.ps1` | Draws the icon |
 
-Other options: `--skins FOLDER` (a LeagueSkins collection, for this run only), `--skin ID`, `--body NAME`, `--anim NAME`, `--fx NAME`, `--time S`, `--shot FILE.bmp`, `--check FILE`, `--bench FILE`.
+Other options: `--skins FOLDER` (a LeagueSkins collection, for this run only), `--skin ID`, `--body NAME`, `--anim NAME`, `--fx NAME`, `--time S`, `--shot FILE.bmp`, `--mods FILE`, `--bench FILE`.
 
 The file readers were written for this project; no parser code was copied. Vitrine isn't endorsed by Riot Games.

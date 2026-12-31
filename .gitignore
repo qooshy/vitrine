@@ -3,3 +3,5 @@ native/shaders.inc
 native/*.tmp
 tmp/
 __pycache__/
+check/full.txt
+check/mods.txt

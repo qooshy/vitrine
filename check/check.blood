@@ -1,0 +1,600 @@
+namespace vitrine
+
+// The checker. It runs the app's own code on real skins and keeps a fingerprint of
+// everything each skin puts on screen, so a run names the skins that changed and how.
+
+const PARTS: [str; 12] = ["model", "pictures", "body", "materials", "standing effects", "animations", "forms", "spells", "effects", "names", "messages", "fallback materials"]
+const COUNTS: [str; 10] = ["loaded", "clips", "effects", "failed", "missing", "forms", "real", "imitated", "spells", "staged"]
+
+pub struct Unit { id: u32, body: str, stamp: u64, ms: f32, parts: Vec<u64>, counts: Vec<u64>, notes: Vec<str> }
+
+/// Results that depend only on what is in the key, kept while one champion is checked.
+pub struct Known { clips: Map<u64, (u64, str)> }
+
+fn mix_s(h: u64, s: str) -> u64 { mix(h, bytes(s)) }
+fn take(tape: std.sync.Shared<std.sync.Mutex<Seen>>) -> Seen {
+    let out = FRESH
+    std.sync.Shared.with_mutex<Seen, ()>(tape, |mut t: Seen| { out = t; t = FRESH })
+    out
+}
+fn still(x: Seen) -> u64 { mix(mix(mix(mix(x.shape, x.image), x.body), x.mats), x.fx) }
+
+/// Every unit, spell and effect starts from the same clock and dice, so that none depends on what ran before.
+fn Scene.level(mut s: Scene) {
+    s.rand = Rand { s: 0x9E37_79B9 }
+    s.clock = 0.0
+    s.next_check = 0.0
+    s.uid = 0
+    s.playing = true
+    s.repeat = true
+    s.speed = 1.0
+}
+
+fn names_of(s: Scene) -> u64 {
+    let h = mix(s.motions.len(), s.effects.len())
+    for m in s.motions { h = mix(mix(mix(mix_s(h, m.name), m.file), m.cues.len()), m.peeks.len()) }
+    for e in s.effects { h = mix(mix(mix(mix_s(h, e.name), e.hash.to_u64()), e.bone.to_u64()), e.aim.to_u64()) }
+    for f in s.forms { h = mix(mix(mix_s(h, f.name), f.key.to_u64()), f.slot.to_u64() * 2 + (if f.on { 1 } else { 0 })); h = mix_f(h, [f.stacks]) }
+    if s.model is .Some(m) {
+        for p in m.parts { h = mix(mix_s(h, p.name), (if p.on { 1 } else { 0 }) + (if p.special { 2 } else { 0 })) }
+        for j in m.joints { h = mix(mix_s(h, j.name), j.elf.to_u64()) }
+    }
+    for t in s.tags { h = mix_s(h, t) }
+    h = mix(h, s.missing.to_u64())
+    for l in s.lost { h = mix_s(mix(h, l.0), l.1) }
+    h
+}
+
+/// Loads a skin already chosen by `load`, then puts it through everything the app can do with it.
+fn measure(mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, mut known: Known, mut out: Unit) needs { Win, Disk } {
+    let front = Eye { pos: v3(0.0, 100.0, 500.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), front: v3(0.0, 0.0, -1.0) }
+    let view: Vec<f32> = []
+    for i in 0..24u64 { view.push(i.to_f32() * 0.25 + 1.0) }
+    let v: Vec<f32> = []
+    let w: Vec<Draw> = []
+    let first = take(tape)
+    out.parts[0] = first.shape
+    out.parts[1] = first.image
+    out.parts[9] = names_of(s)
+    out.counts[0] = 1
+    for r in s.mats { if r.real is .None { out.counts[7] += 1 } else { out.counts[6] += 1 } }
+    s.draw(front, view, mut v, mut w)
+    let a = take(tape)
+    for _n in 0..5u64 { s.advance(0.1) }
+    s.draw(front, view, mut v, mut w)
+    let b = take(tape)
+    out.parts[2] = mix(a.body, b.body)
+    out.parts[3] = mix(a.mats, b.mats)
+    out.parts[4] = mix(a.fx, b.fx)
+    if a.wrong || b.wrong { out.fault("not a number while standing") }
+
+    // Each animation's pose at four moments. The same file on the same skeleton gives the same poses.
+    let bones: u64 = 7
+    if s.model is .Some(m) {
+        for j in m.joints { bones = mix_f(mix(mix(bones, j.elf.to_u64()), (j.parent + 1).to_u64()), [j.pos.x, j.pos.y, j.pos.z, j.rot.x, j.rot.y, j.rot.z, j.rot.w, j.size.x, j.size.y, j.size.z, j.inv.a.x, j.inv.a.y, j.inv.a.z, j.inv.a.w, j.inv.b.x, j.inv.b.y, j.inv.b.z, j.inv.b.w, j.inv.c.x, j.inv.c.y, j.inv.c.z, j.inv.c.w]) }
+        for k in m.influences { bones = mix(bones, k.to_u64()) }
+    }
+    let moves: u64 = 3
+    let seen: Set<u64> = []
+    let world: Vec<M34> = []
+    let rows: Vec<f32> = []
+    for i in 0..s.motions.len() {
+        let f = s.motions[i].file
+        if !seen.insert(f) { continue }
+        out.counts[1] += 1
+        let k = mix(bones, f)
+        if known.clips.lookup(k) is .Some(x) { moves = mix(moves, x.0); if x.1.len() > 0 { out.fault("animation ${s.motions[i].name}: ${x.1}") }; continue }
+        let why = ""
+        let d = s.fetch(f) catch { Bad { why: t } => { why = t; [] } }
+        let c = if why.len() == 0 { load_anm(d) catch { Bad { why: t } => { why = t; Clip.empty() } } } else { Clip.empty() }
+        if why.len() > 0 { out.fault("animation ${s.motions[i].name}: $why"); moves = mix_s(moves, why); continue }
+        let h = mix_f(c.tracks.len(), [c.length, c.fps])
+        let broken = false
+        if s.model is .Some(m) {
+            c.bind(m)
+            for at in [0.0f32, 0.31, 0.62, 0.97] { pose(m, c, at * c.length, [], IDENTITY, mut world, mut rows); h = mix_f(h, rows); if bad(rows) { broken = true } }
+        }
+        let word = if c.length <= 0.0 { "empty" } else if broken { "not a number" } else { "" }
+        if word.len() > 0 { out.fault("animation ${s.motions[i].name}: $word") }
+        let _ = known.clips.insert(k, (h, word))
+        moves = mix(moves, h)
+    }
+    out.parts[5] = moves
+
+    let look: u64 = 5
+    for f in 0..s.forms.len() {
+        out.counts[5] += 1
+        s.level()
+        s.switch_form(f)
+        for _n in 0..3u64 { s.advance(0.1) }
+        s.draw(front, view, mut v, mut w)
+        let x = take(tape)
+        look = mix(look, still(x))
+        if x.wrong { out.fault("form ${s.forms[f].name}: not a number") }
+    }
+    out.parts[6] = look
+
+    // Every attack and spell from start to end, with what it launches.
+    look = 5
+    for m in 0..s.motions.len() {
+        if spell_slot(s.motions[m].lower) < 0 { continue }
+        out.counts[8] += 1
+        s.systems.clear()
+        s.level()
+        s.play(m.to_i32())
+        if s.acts.len() > 0 { out.counts[9] += 1 }
+        look = mix(look, s.acts.len())
+        for q in s.acts { look = mix_f(mix(mix(mix(look, q.effect.to_u64()), q.bone.to_u64()), if q.falls { 1 } else { 0 }), [q.at, q.until, q.trip, q.reach, q.rise]) }
+        let laps = if s.acts.len() > 0 { (s.length() * 10.0).to_u64() + 1 } else { 3 }
+        for n in 0..laps { s.advance(0.1); if n % 3 == 1 { s.draw(front, view, mut v, mut w) } }
+        let x = take(tape)
+        look = mix(look, still(x))
+        if x.wrong { out.fault("spell ${s.motions[m].name}: not a number") }
+    }
+    out.parts[7] = look
+
+    look = 5
+    for e in 0..s.effects.len() {
+        out.counts[2] += 1
+        s.level()
+        s.solo_effect(e.to_i32())
+        for n in 0..6u64 { s.advance(0.1); if n == 1 || n == 5 { s.draw(front, view, mut v, mut w) } }
+        let x = take(tape)
+        look = mix(look, still(x))
+        if x.wrong { out.fault("effect ${s.effects[e].name}: not a number") }
+    }
+    out.parts[8] = look
+
+    // The stand-ins for materials whose shader can't be loaded are never needed today, so they are asked for by name.
+    let c: Vec<f32> = []
+    for i in 0..s.mat_src.len() {
+        if s.imitate(s.mat_src[i].0, s.mat_src[i].1) is .Some(q) { q.constants(0.7, mut c); Win.mat([q.tex[0], q.tex[1], q.tex[2], q.tex[3], q.tex[4], q.tex[5], q.tex[6], q.tex[7], q.tex[8], q.tex[9], q.tex[10]], c) }
+    }
+    let y = take(tape)
+    out.parts[11] = mix(y.mats, y.image)
+    if y.wrong { out.fault("fallback material: not a number") }
+    out.counts[4] = s.missing.to_u64()
+    if s.missing > 0 { out.notes.push("${s.missing} missing images or meshes") }
+}
+fn Unit.fault(mut u: Unit, why: str) { u.counts[3] += 1; u.notes.push(why.clone()) }
+fn Unit.new(id: u32, body: str) -> Unit { Unit { id, body: body.clone(), stamp: 0, ms: 0.0, parts: Vec.filled(PARTS.len(), 0), counts: Vec.filled(COUNTS.len(), 0), notes: [] } }
+
+/// One skin of the game on one body.
+fn check_skin(mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, mut known: Known, alias: str, body: str, id: u32) -> Unit needs { Win, Disk } {
+    let out = Unit.new(id, body)
+    let from = Disk.time()
+    s.level()
+    let _ = take(tape)
+    let why = ""
+    s.load(alias, std.text.ascii_lower_str(body), id % 1000) catch { Bad { why: t } => why = t }
+    out.parts[10] = mix_s(1, why)
+    // A body the game gives no model of its own is as it should be.
+    if why.len() > 0 { if body == alias || !why.starts_with("Missing file") { out.fault(why) } } else { measure(mut s, tape, mut known, mut out) }
+    out.ms = ((Disk.time() - from) * 1000.0).to_f32()
+    out
+}
+
+/// A mod file, opened the way the app opens a dropped one, with every sentence it shows.
+fn check_mod(mut u: Ui, mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, path: str, name: str) -> Unit needs { Win, Disk } {
+    let out = Unit.new(0, name)
+    let from = Disk.time()
+    s.level()
+    u.body = ""
+    u.skin = 0
+    let _ = take(tape)
+    use_mod(mut u, mut s, path, name)
+    let h = mix_s(u.skin.to_u64(), u.note.replace(path, ""))
+    for t in u.trouble { h = mix_s(h, t); out.notes.push(t.clone()) }
+    if u.note.len() > 0 { out.fault(u.note) }
+    // Lost files are named from the paths the mod's or the game's data mentions, so the names of those in use are tried.
+    let named: u64 = 0
+    for f in s.used { let t = s.file_name(f); if !t.starts_with("file ") { named += 1 }; h = mix_s(h, t) }
+    if named > 0 { out.notes.push("$named of ${s.used.len()} files named") }
+    let known = Known { clips: Map.new() }
+    if !(s.model is .None) && u.note.len() == 0 { measure(mut s, tape, mut known, mut out) }
+    u.tell(s)
+    for t in u.trouble { h = mix_s(h, t) }
+    out.parts[10] = h
+    out.stamp = if s.over is .Some(o) { let q = o.pieces.len(); for p in o.pieces { q = mix(mix(q, p.hash), p.size) }; q } else { 0 }
+    s.over = .None
+    s.clear()
+    u.note = ""
+    u.trouble.clear()
+    u.mod_path = ""
+    out.ms = ((Disk.time() - from) * 1000.0).to_f32()
+    out
+}
+
+/// The side panels in both languages: every tab, a few searches, and the custom skins list without Magnolia.
+fn check_panels(mut u: Ui, mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, id: u32) -> Unit needs { Win, Disk } {
+    let out = Unit.new(id, "panels")
+    let from = Disk.time()
+    let p = Paint { v: [], glyphs: Vec.filled(3 * GLYPHS * 7, 0.0), k: 1.0, clip: Box4 { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let _ = Win.font(mut p.glyphs)
+    s.level()
+    select(mut u, mut s, id, "")
+    let _ = take(tape)
+    s.probed = false
+    s.probe()
+    let r = take(tape)
+    out.parts[1] = r.image
+    out.parts[3] = r.mats
+    let h: u64 = 1
+    for english in [true, false] {
+        u.english = english
+        for tab in 0..5u32 { u.tab = tab; p.v.clear(); u.draw(mut p, s, 1600.0, 900.0); h = mix(h, bytes(p.v)) }
+        for q in ["", "ahri", "84102", "kda firestarter", "zzz"] { u.query = q.clone(); u.filter(); p.v.clear(); u.draw(mut p, s, 1600.0, 900.0); h = mix(h, bytes(p.v)) }
+        u.query = ""
+        u.local = "no such folder"
+        u.source = 1
+        u.read_own()
+        u.filter()
+        p.v.clear()
+        u.draw(mut p, s, 1600.0, 900.0)
+        h = mix(h, bytes(p.v))
+        u.source = 0
+        u.own.clear()
+        u.own_note = ""
+        u.filter()
+    }
+    // The catalogue itself, name by name, as each language's client data gives it.
+    for lang in ["default", "fr_fr"] {
+        let list = load_catalog(s.root, lang) catch { Bad { why } => { h = mix_s(h, why); [] } }
+        for c in list {
+            h = mix_s(mix_s(mix_s(mix(h, c.id.to_u64()), c.name), c.lower), c.alias)
+            for k in c.skins { h = mix(mix(mix_s(mix_s(mix(h, k.id.to_u64()), k.name), k.lower), k.parent.to_u64()), k.color.to_u64()) }
+        }
+    }
+    u.english = true
+    u.tab = 0
+    let (view, eye) = u.camera(1.0, 1600.0, 900.0)
+    out.parts[10] = mix_f(mix_f(h, view), [eye.pos.x, eye.pos.y, eye.pos.z])
+    out.counts[0] = 0
+    out.ms = ((Disk.time() - from) * 1000.0).to_f32()
+    out
+}
+
+fn Unit.line(u: Unit) -> str {
+    let s = "${u.id}\t${u.body}\t${hex(u.stamp, 16)}\t${u.ms.to_u32()}\t"
+    for i in 0..u.parts.len() { if i > 0 { s.push(" ") }; s.push(hex(u.parts[i] >> 32, 8)) }
+    s.push("\t")
+    for i in 0..u.counts.len() { if i > 0 { s.push(" ") }; s.push("${u.counts[i]}") }
+    s.push("\t")
+    for i in 0..u.notes.len() { if i > 0 { s.push(" | ") }; if i < 6 { s.push(u.notes[i].replace("\t", " ").replace("\n", " ")) } }
+    s.push("\n")
+    s
+}
+
+// ---- What a skin exercises ----
+
+/// Field and class names the app's source mentions, as the game hashes them.
+fn read_words(path: str) -> Set<u32> needs { std.sys.Fs } {
+    let out: Set<u32> = []
+    let t = std.sys.Fs.read_text(path) catch { _ => "" }
+    for l in t.lines() { let _ = out.insert(key(l)) }
+    out
+}
+fn small(d: [u8], v: Val) -> u64 {
+    match v.ty {
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 0x87 => { let x = num(d, v, 0.0); if x >= 0.0 && x < 24.0 { x.to_u64() + 1 } else { 0 } }
+        10 => { let x = f32_at(d, v.at); if x == 0.0 { 1 } else if x < 0.0 { 2 } else if x == 1.0 { 3 } else { 4 } }
+        16 => if u16_at(d, v.at) == 0 { 1 } else { 2 }
+        17 | 0x84 => if u32_at(d, v.at) == 0 { 1 } else { 2 }
+        _ => 0
+    }
+}
+fn walk(d: [u8], cls: u32, st: u64, words: Set<u32>, mut out: Set<u32>, depth: u32) {
+    if st == 0 || depth > 12 { return }
+    let p = st + 2
+    for _i in 0..u16_at(d, st).to_u64() {
+        if p + 5 > d.len() { break }
+        let ty = u8_at(d, p + 4)
+        let name = u32_at(d, p)
+        let v = Val { ty, at: p + 5 }
+        if words.contains(name) {
+            let h = mix(mix(mix(cls.to_u64(), name.to_u64()), ty.to_u64()), small(d, v))
+            let _ = out.insert((h >> 32).to_u32() | 0x8000_0000)
+            if ty == 0x82 || ty == 0x83 { walk(d, sub_class(d, v), sub(d, v), words, mut out, depth + 1) }
+            if ty == 0x80 || ty == 0x81 || ty == 0x85 { for x in items(d, v) { if x.ty == 0x82 || x.ty == 0x83 { let _ = out.insert((mix(mix(h, 1), sub_class(d, x).to_u64()) >> 32).to_u32() | 0x8000_0000); walk(d, sub_class(d, x), sub(d, x), words, mut out, depth + 1) } } }
+            if ty == 0x86 { for x in pairs(d, v) { if x.1.ty == 0x82 || x.1.ty == 0x83 { walk(d, sub_class(d, x.1), sub(d, x.1), words, mut out, depth + 1) } } }
+        }
+        p = if ty == 17 && name == NAME_KEY { p + 5 + (if cls == key("StaticMaterialDef") { 8 } else { 4 }) } else { skip(d, ty, p + 5) }
+    }
+}
+/// The branches of the app's code that ran, in steps of how often, and the kinds of data that were there.
+fn traits(s: Scene, words: Set<u32>, mut room: Vec<u8>) -> Vec<u32> needs { Disk } {
+    let set: Set<u32> = []
+    let _ = Disk.branches(mut room)
+    for i in 0..room.len() {
+        let n = room[i]
+        if n == 0 { continue }
+        let step: u32 = if n == 1 { 0 } else if n < 4 { 1 } else if n < 32 { 2 } else { 3 }
+        let _ = set.insert(i.to_u32() * 4 + step)
+    }
+    for o in s.props.objs { walk(s.props.files[o.file.to_u64()], o.cls, o.at, words, mut set, 0) }
+    let out: Vec<u32> = []
+    for x in set.items_view() { out.push(x) }
+    out
+}
+/// Greedy cover: again and again the unit that adds the most for its time.
+fn cover(sets: Vec<Vec<u32>>, cost: Vec<f32>) -> Vec<u64> {
+    let have: Set<u32> = []
+    let left: Vec<bool> = Vec.filled(sets.len(), true)
+    let worth: Vec<f32> = []
+    for i in 0..sets.len() { worth.push(sets[i].len().to_f32() / (cost[i] + 30.0)) }
+    let out: Vec<u64> = []
+    loop {
+        // Gains only shrink, so an old value is an upper limit and most units need no recount.
+        let best: i64 = -1
+        let top: f32 = 0.0
+        loop {
+            let at: i64 = -1
+            let most: f32 = 0.0
+            for i in 0..sets.len() { if left[i] && worth[i] > most { most = worth[i]; at = i.to_i64() } }
+            if at < 0 { break }
+            if at == best { break }
+            let n: u64 = 0
+            for x in sets[at.to_u64()] { if !have.contains(x) { n += 1 } }
+            worth[at.to_u64()] = n.to_f32() / (cost[at.to_u64()] + 30.0)
+            if n == 0 { left[at.to_u64()] = false; continue }
+            if worth[at.to_u64()] >= top { top = worth[at.to_u64()]; best = at }
+        }
+        if best < 0 { break }
+        left[best.to_u64()] = false
+        out.push(best.to_u64())
+        for x in sets[best.to_u64()] { let _ = have.insert(x) }
+    }
+    out
+}
+
+// ---- Workers ----
+
+/// Gives the PC to a match for as long as one is on.
+fn yield_to_match() needs { Disk } { while Disk.match_on() != 0 { Disk.sleep(4000) } }
+
+/// Takes jobs until none are left. A job is a champion, one skin, a mod or the panels.
+fn work(tape: std.sync.Shared<std.sync.Mutex<Seen>>, dir: str, me: str) needs { Win, Disk, std.sys.Env, std.sys.Fs } {
+    let u = Ui.new()
+    let s = Scene.new(find_league())
+    u.champs = load_catalog(s.root, "default") catch { _ => return }
+    u.filter()
+    let jobs: Vec<str> = []
+    let t = std.sys.Fs.read_text("$dir/jobs.txt") catch { _ => "" }
+    for l in t.lines() { jobs.push(l.clone()) }
+    let words = read_words("$dir/words.txt")
+    let deep = arg("--cover") == "1"
+    // The map's reflections are loaded once; done here so that no skin is charged for them.
+    s.probe()
+    let room = Vec.zeroed_u8(if deep { let none: Vec<u8> = []; Disk.branches(mut none).to_u64() } else { 0 })
+    let out = ""
+    let picks = ""
+    loop {
+        yield_to_match()
+        let n = Disk.next().to_u64()
+        if n >= jobs.len() { break }
+        let j = jobs[n].split("\t")
+        if j[0] == "m" { let r = check_mod(mut u, mut s, tape, j[1], j[2]); out.push(r.line()); continue }
+        if j[0] == "p" { let r = check_panels(mut u, mut s, tape, (std.num.parse_u64(j[1]) ?? 0).to_u32()); out.push(r.line()); s.clear(); continue }
+        let i = std.num.parse_u64(j[1]) ?? 0
+        let alias = u.champs[i].alias.clone()
+        let list: Vec<(u32, str)> = []
+        if j[0] == "c" {
+            let more = s.extras_of(alias)
+            for k in u.champs[i].skins { list.push((k.id, alias.clone())); for e in more { list.push((k.id, e.clone())) } }
+        } else { list.push(((std.num.parse_u64(j[2]) ?? 0).to_u32(), j[3].clone())) }
+        let known = Known { clips: Map.new() }
+        let stamp: u64 = 0
+        let sets: Vec<Vec<u32>> = []
+        let cost: Vec<f32> = []
+        for x in list {
+            yield_to_match()
+            if deep { let _ = Disk.branches(mut room) }
+            let r = check_skin(mut s, tape, mut known, alias, x.1, x.0)
+            if deep { sets.push(traits(s, words, mut room)); cost.push(r.ms) }
+            if stamp == 0 { if s.wad is .Some(w) { stamp = bytes(w.toc) } }
+            r.stamp = stamp
+            out.push(r.line())
+        }
+        if deep {
+            for p in cover(sets, cost) {
+                picks.push("${list[p].0}\t${list[p].1}\t${cost[p].to_u32()}\t")
+                for f in sets[p] { picks.push("$f ") }
+                picks.push("\n")
+            }
+        }
+    }
+    s.clear()
+    std.sys.write_text("$dir/out-$me.txt", out) catch { _ => () }
+    if deep { std.sys.write_text("$dir/picks-$me.txt", picks) catch { _ => () } }
+}
+
+// ---- The run ----
+
+struct Line { name: str, stamp: str, ms: u64, parts: str, counts: str, notes: str }
+fn read_lines(path: str, mut out: Vec<Line>) needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(path) catch { _ => "" }
+    for l in t.lines() {
+        let f = l.split("\t")
+        if f.len() < 7 { continue }
+        out.push(Line { name: "${f[0]} ${f[1]}", stamp: f[2].clone(), ms: std.num.parse_u64(f[3]) ?? 0, parts: f[4].clone(), counts: f[5].clone(), notes: f[6].clone() })
+    }
+}
+fn say(s: str) needs { Disk } { Disk.say("$s\n") }
+fn secs(t: f64) -> str { let n = (t * 10.0).to_u64(); "${n / 10}.${n % 10} s" }
+
+/// Broken copies of the smallest mod at hand, made in the scratch folder: cut short, emptied, and with bytes changed here and there.
+fn damage(own: Vec<Own>, dir: str) -> Vec<str> needs { Win, std.sys.Fs } {
+    let out: Vec<str> = []
+    let best: u64 = 200_000_000
+    let from = ""
+    for o in own { let n = length_of(o.path) catch { _ => continue }; if n < best { best = n; from = o.path.clone() } }
+    if from.len() == 0 { return out }
+    let whole = span(from, 0, best) catch { _ => return out }
+    let n = whole.len()
+    for k in 0..12u64 {
+        let d: Vec<u8> = if k == 0 { [] } else if k == 1 { whole.slice(0, n * 6 / 10) } else if k == 2 { whole.slice(0, n - 30) } else { whole.clone() }
+        // The end of a zip is its list of files; the rest is their content.
+        if k >= 3 && k < 9 { let at = n - 60 - k * 37; if at < n { d[at] = d[at] ^ 0x15 } }
+        if k >= 9 { for i in 0..20u64 { let at = n / 21 * (i + 1) + k; if at < n { d[at] = d[at] ^ 0x41 } } }
+        let path = "$dir/damaged-$k.fantome"
+        std.sys.Fs.write_atomic(path, d) catch { _ => continue }
+        out.push("m\t$path\tdamaged $k")
+    }
+    out
+}
+
+fn run_all(tape: std.sync.Shared<std.sync.Mutex<Seen>>) -> u8 needs { Win, Disk, std.sys.Env, std.sys.Fs } {
+    let dir = arg("--dir")
+    let me = arg("--worker")
+    if me.len() > 0 { Disk.share(arg("--run")); work(tape, dir, me); return 0 }
+    let mode = arg("--mode")
+    let refs = arg("--refs")
+    let from = Disk.time()
+    let u = Ui.new()
+    let s = Scene.new(find_league())
+    u.champs = load_catalog(s.root, "default") catch { Bad { why } => { say(why); return 2 } }
+    let old: Vec<Line> = []
+    read_lines("$refs/${if mode == "quick" { "quick.txt" } else { "full.txt" }}", mut old)
+    read_lines("$refs/mods.txt", mut old)
+
+    let jobs: Vec<(f32, str)> = []
+    jobs.push((1.0, "p\t103086\tpanels"))
+    u.read_own()
+    for o in u.own { jobs.push((2.0e9, "m\t${o.path}\t${o.name}")) }
+    for d in damage(u.own, dir) { jobs.push((2.0e9, d.clone())) }
+    if arg("--mods").len() > 0 { for f in arg("--mods").split("|") { let b = f.split("/"); jobs.push((2.0e9, "m\t$f\t${b[b.len() - 1]}")) } }
+    if mode == "quick" {
+        let t = std.sys.Fs.read_text("$refs/quick.txt") catch { _ => "" }
+        for l in t.lines() {
+            let f = l.split("\t")
+            if f.len() < 2 || f[1] == "panels" { continue }
+            let id = std.num.parse_u64(f[0]) ?? 0
+            let ms = if f.len() > 3 { std.num.parse_u64(f[3]) ?? 100 } else { 100 }
+            for i in 0..u.champs.len() { if u.champs[i].id.to_u64() == id / 1000 { jobs.push((ms.to_f32(), "s\t$i\t$id\t${f[1]}")) } }
+        }
+    } else {
+        // The longest champions first, by the last run's times, so that all workers end together.
+        let took: Map<u64, u64> = Map.new()
+        for l in old { let c = (std.num.parse_u64(l.name.split(" ")[0]) ?? 0) / 1000; let was = took.lookup(c) ?? 0; let _ = took.insert(c, was + l.ms) }
+        let only = arg("--only")
+        for i in 0..u.champs.len() {
+            if only.len() > 0 && !std.text.ascii_lower_str(only).split(",").contains(std.text.ascii_lower_str(u.champs[i].alias)) { continue }
+            let ms = took.lookup(u.champs[i].id.to_u64()) ?? u.champs[i].skins.len() * 100
+            jobs.push((ms.to_f32(), "c\t$i"))
+        }
+    }
+    jobs.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let text = ""
+    for j in jobs { text.push(j.1); text.push("\n") }
+    std.sys.write_text("$dir/jobs.txt", text) catch { _ => { say("Can't write to $dir"); return 2 } }
+
+    if Disk.match_on() != 0 { say("A match is on: the check waits until it is over.") }
+    let run = "vitrine-check-${hex(from.to_bits(), 16)}"
+    Disk.share(run)
+    let cores = Disk.cores()
+    let want = (std.num.parse_u64(arg("--workers")) ?? std.num.max(cores.to_u64(), 2) - 1).to_u32()
+    for k in 0..want { let _ = Disk.spawn("--worker $k --run $run --dir \"$dir\" --cover ${if mode == "pick" { "1" } else { "0" }} --league \"${s.root}\"") }
+    let broken = Disk.failed()
+    let took = Disk.time() - from
+    if broken > 0 { say("$broken of $want workers crashed: what they were doing is missing below.") }
+
+    let new: Vec<Line> = []
+    for k in 0..want { read_lines("$dir/out-$k.txt", mut new) }
+    let sums: Vec<u64> = Vec.filled(COUNTS.len(), 0)
+    for l in new { let c = l.counts.split(" "); for i in 0..sums.len() { sums[i] += std.num.parse_u64(c[i]) ?? 0 } }
+    let line = ""
+    for i in 0..sums.len() { line.push("${COUNTS[i]} ${sums[i]}  ") }
+    say(line)
+    say("${new.len()} checked in ${secs(took)} by $want workers")
+
+    if mode == "pick" { pick_quick(dir, refs, want, new); return 0 }
+    if arg("--accept") == "1" { keep(refs, mode, new, old); say("Kept as the new reference."); return if broken > 0 { 2 } else { 0 } }
+
+    let at: Map<str, u64> = Map.new()
+    for i in 0..old.len() { let _ = at.insert(old[i].name.clone(), i) }
+    let per: Vec<u64> = Vec.filled(PARTS.len(), 0)
+    let list = ""
+    let (changed, fresh, patched): (u64, u64, u64) = (0, 0, 0)
+    for l in new {
+        let .Some(i) = at.lookup(l.name) else { fresh += 1; list.push("${l.name}: not in the reference\n"); continue }
+        if old[i].parts == l.parts { continue }
+        changed += 1
+        let other = old[i].stamp != l.stamp
+        if other { patched += 1 }
+        let (a, b) = (old[i].parts.split(" "), l.parts.split(" "))
+        let what = ""
+        for k in 0..PARTS.len() { if k < a.len() && a[k] != b[k] { per[k] += 1; if what.len() > 0 { what.push(", ") }; what.push(PARTS[k]) } }
+        list.push("${l.name}: $what${if other { " (its game files changed too)" } else { "" }}${if l.notes != old[i].notes { " - now says: ${l.notes}" } else { "" }}\n")
+    }
+    std.sys.write_text("$dir/changed.txt", list) catch { _ => () }
+    let gone: u64 = 0
+    if new.len() < old.len() { gone = old.len() - new.len() }
+    if changed == 0 && fresh == 0 && gone == 0 && broken == 0 { say("SAME as the reference."); return 0 }
+    say("CHANGED: $changed units ($patched of them with changed game files), $fresh new, $gone missing")
+    for k in 0..PARTS.len() { if per[k] > 0 { say("  ${PARTS[k]}: ${per[k]}") } }
+    let shown: u64 = 0
+    for l in list.lines() { if shown < 12 { say("  $l") }; shown += 1 }
+    if shown > 12 { say("  ... all $shown in $dir/changed.txt") }
+    1
+}
+
+fn put(mut t: str, l: Line) { let n = l.name.split(" "); let body = l.name[n[0].len() + 1..l.name.len()].clone(); t.push("${n[0]}\t$body\t${l.stamp}\t${l.ms}\t${l.parts}\t${l.counts}\t${l.notes}\n") }
+/// Mods are the user's own and stay out of the shared files.
+fn keep(refs: str, mode: str, new: Vec<Line>, old: Vec<Line>) needs { std.sys.Fs } {
+    let mine = ""
+    let game = ""
+    let at: Map<str, u64> = Map.new()
+    for i in 0..new.len() { let _ = at.insert(new[i].name.clone(), i) }
+    for l in new { if l.name.starts_with("0 ") { put(mut mine, l) } else { put(mut game, l) } }
+    std.sys.write_text("$refs/mods.txt", mine) catch { _ => () }
+    std.sys.write_text("$refs/$mode.txt", game) catch { _ => () }
+    // The other list follows for the skins both have.
+    let second = if mode == "full" { "quick" } else { "full" }
+    let _ = old.len()
+    let both: Vec<Line> = []
+    read_lines("$refs/$second.txt", mut both)
+    if both.len() == 0 { return }
+    let text = ""
+    for l in both { if at.lookup(l.name) is .Some(i) { put(mut text, new[i]) } else { put(mut text, l) } }
+    std.sys.write_text("$refs/$second.txt", text) catch { _ => () }
+}
+/// The odd ones that broke before are always in.
+const ODD: [str; 3] = ["432000 Bard", "112000 ViktorSingularity", "11116 MasterYi"]
+
+fn pick_quick(dir: str, refs: str, workers: u32, all: Vec<Line>) needs { Disk, std.sys.Fs } {
+    let names: Vec<str> = []
+    let sets: Vec<Vec<u32>> = []
+    let cost: Vec<f32> = []
+    let every: Set<u32> = []
+    for k in 0..workers {
+        let t = std.sys.Fs.read_text("$dir/picks-$k.txt") catch { _ => "" }
+        for l in t.lines() {
+            let f = l.split("\t")
+            if f.len() < 4 { continue }
+            names.push("${f[0]} ${f[1]}")
+            cost.push((std.num.parse_u64(f[2]) ?? 0).to_f32())
+            let x: Vec<u32> = []
+            for n in f[3].split(" ") { if n.len() > 0 { let v = (std.num.parse_u64(n) ?? 0).to_u32(); x.push(v); let _ = every.insert(v) } }
+            sets.push(move x)
+        }
+    }
+    let got: Set<str> = []
+    for o in ODD { let _ = got.insert(o.clone()) }
+    let _ = got.insert("103086 panels")
+    let ms: f32 = 0.0
+    for p in cover(sets, cost) { let _ = got.insert(names[p].clone()); ms += cost[p] }
+    let text = ""
+    for l in all { if got.contains(l.name) { put(mut text, l) } }
+    std.sys.write_text("$refs/quick.txt", text) catch { _ => () }
+    let branches: u64 = 0
+    for x in every.items_view() { if x < 0x8000_0000 { branches += 1 } }
+    say("${every.len()} traits seen ($branches of code, ${every.len() - branches} of data); ${got.len()} units cover them all, ${secs(ms.to_f64() / 1000.0)} of work")
+}
+
+pub fn main() -> u8 { provide { Disk, std.sys.SystemEnv, std.sys.SystemFs } { go() } }
+fn go() -> u8 needs { Disk, std.sys.Env, std.sys.Fs } {
+    let tape: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(FRESH)
+    let code = provide { Recorder(tape) } { run_all(tape) }
+    std.sync.Shared.release_mutex<Seen>(move tape)
+    code
+}

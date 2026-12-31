@@ -66,7 +66,7 @@ fn Ui.tell(mut u: Ui, s: Scene) {
     u.told = s.lost.len()
     for i in from..s.lost.len() {
         let l = s.lost[i]
-        if i < 4 { u.trouble.push("${s.file_name(l.0)}: ${plain(l.1)}") }
+        if i < 4 { u.trouble.push("${s.file_name(l.0)}: ${plain(l.1, true)}") }
         if i == 4 { u.trouble.push("") }
     }
     if s.lost.len() > 4 {
@@ -382,7 +382,7 @@ fn check_mods(mut u: Ui, mut s: Scene, only: str) -> str needs { Win } {
         out.push("${if bad == 0 && s.lost.len() == 0 && tris > 0 { "ok " } else { "?? " }} $name -> ${u.skin}: $tris triangles, $parts parts, ${s.mats.len()} materials ($real real), ${s.motions.len()} animations ($bad bad), ${s.effects.len()} effects, mod files ${s.used.len()}/$total, lost ${s.lost.len()}\n")
         for t in u.trouble { out.push("    says: $t\n") }
         let n: u64 = 0
-        for l in s.lost { if n < 6 { out.push("    lost ${s.file_name(l.0)}: ${plain(l.1)}\n") }; n += 1 }
+        for l in s.lost { if n < 6 { out.push("    lost ${s.file_name(l.0)}: ${plain(l.1, true)}\n") }; n += 1 }
     }
     "$good of ${u.own.len()} open with nothing missing\n$out"
 }

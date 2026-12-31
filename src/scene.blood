@@ -208,7 +208,7 @@ pub fn Scene.file_name(s: Scene, h: u64) -> str {
     "file ${hex(h, 16)}"
 }
 /// "Missing file 0123..." says nothing next to the file's name.
-pub fn plain(why: str) -> str { if why.starts_with("Missing file") { "missing from the mod and from the game" } else { why.clone() } }
+pub fn plain(why: str, modded: bool) -> str { if why.starts_with("Missing file") { if modded { "missing from the mod and from the game" } else { "missing from the game" } } else { why.clone() } }
 fn Scene.image(mut s: Scene, h: u64) -> u32 needs { Win } {
     if h == 0 { return 0 }
     if s.tex.lookup(h) is .Some(t) { return t }
@@ -321,8 +321,10 @@ pub fn Scene.load(mut s: Scene, alias: str, body: str, skin: u32) needs { Win } 
     s.tags = [std.text.ascii_lower_str(text(d, get(d, o.at, "championSkinName"))), "${body}skin${if skin < 10 { "0" } else { "" }}$skin"]
     let mesh = get_sub(d, o.at, "skinMeshProperties")
     let shape = file_ref(d, get(d, mesh, "simpleSkin"))
-    let skn = s.fetch(shape) catch { Bad { why } => fail Bad { why: "The model can't be shown: ${s.file_name(shape)} \u{2013} ${plain(why)}" } }
-    let m = load_skn(skn) catch { Bad { why } => fail Bad { why: "The model can't be shown: ${s.file_name(shape)} \u{2013} ${plain(why)}" } }
+    if shape == 0 { fail Bad { why: "Missing file: this body has no model of its own" } }
+    let modded = !(s.over is .None)
+    let skn = s.fetch(shape) catch { Bad { why } => fail Bad { why: "The model can't be shown: ${s.file_name(shape)} \u{2013} ${plain(why, modded)}" } }
+    let m = load_skn(skn) catch { Bad { why } => fail Bad { why: "The model can't be shown: ${s.file_name(shape)} \u{2013} ${plain(why, modded)}" } }
     let bones = file_ref(d, get(d, mesh, "skeleton"))
     let trouble = ""
     let skl = s.fetch(bones) catch { Bad { why } => { trouble = why; [] } }

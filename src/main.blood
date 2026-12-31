@@ -21,6 +21,7 @@ fn select(mut u: Ui, mut s: Scene, id: u32, body: str) needs { Win } {
     for e in s.extras_of(alias) { u.bodies.push(e.clone()) }
     if (u.tab == 4 && u.bodies.len() < 2) || (u.tab == 3 && s.forms.len() == 0) { u.tab = 0 }
     u.skin = id
+    u.pack = Win.pack(id, 0) != 0
     u.body = move name
     if !keep { u.right = 0.0 }
     u.frame_model(s)
@@ -42,6 +43,7 @@ fn act(mut u: Ui, mut s: Scene, a: Act) needs { Win } {
         .Backdrop => set_backdrop(mut u, mut s, (u.backdrop + 1) % BACKDROPS.len())
         .Language => { u.english = !u.english; let root = s.root.clone(); u.champs = load_catalog(root, if u.english { "default" } else { "fr_fr" }) catch { Bad { why } => { u.note = why; [] } }; u.open = -1; for i in 0..u.champs.len() { if u.champs[i].id == u.skin / 1000 { u.open = i.to_i32() } }; u.filter() }
         .Reset => { u.look = u.fit; u.dist = u.fit_dist; u.yaw = 0.35; u.pitch = 0.16 }
+        .Pack => { let _ = Win.pack(u.skin, 1) }
         .Clear => { u.query = ""; u.left = 0.0; u.filter() }
         _ => ()
     }
@@ -277,6 +279,7 @@ fn run() -> u8 needs { Win, std.sys.Env, std.sys.Fs } {
         std.sys.write_text(check, r) catch { _ => () }
         return 0
     }
+    Win.packs(arg("--skins"))
     let want = std.num.parse_u64(arg("--skin")) ?? 0
     if want > 0 { select(mut u, mut s, want.to_u32(), arg("--body")) }
     let clip = std.text.ascii_lower_str(arg("--anim"))

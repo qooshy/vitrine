@@ -22,6 +22,8 @@ pub extern service Win {
     fn time() -> f64 = "vt_time"
     fn uptime() -> f64 = "vt_uptime"
     fn open(path: [u8]) -> i64 = "vt_open"
+    fn packs(folder: [u8]) = "vt_packs"
+    fn pack(id: u32, open: i32) -> i32 = "vt_pack"
     fn read(at: u64, mut into: [u8]) -> i64 = "vt_read"
     fn close() = "vt_close"
     fn names(mut into: [u8]) -> std.ffi.CSize = "vt_names"

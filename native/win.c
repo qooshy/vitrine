@@ -5,6 +5,9 @@
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include <dwmapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <stdio.h>
 #include <stdint.h>
 #include "shaders.inc"
 
@@ -176,6 +179,31 @@ int64_t vt_open(const uint8_t *p, size_t n) {
   LARGE_INTEGER s; if (fh == INVALID_HANDLE_VALUE || !GetFileSizeEx(fh, &s)) return -1; return s.QuadPart;
 }
 int64_t vt_read(uint64_t at, uint8_t *b, size_t n) { OVERLAPPED o = { 0 }; o.Offset = (DWORD)at; o.OffsetHigh = (DWORD)(at >> 32); DWORD g = 0; ReadFile(fh, b, (DWORD)n, &g, &o); return g; }
+// ---- a LeagueSkins collection on this PC: skins\<champion>\<skin>\<skin>.fantome, chromas one folder deeper ----
+static wchar_t packs[MAX_PATH];
+static int is_there(const wchar_t *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
+// Uses the folder given, or looks where a download usually lands.
+void vt_packs(const uint8_t *p, size_t n) {
+  packs[0] = 0; if (n) { int k = MultiByteToWideChar(CP_UTF8, 0, (const char*)p, (int)n, packs, MAX_PATH - 1); packs[k] = 0; for (wchar_t *c = packs; *c; c++) if (*c == '/') *c = '\\'; return; }
+  static const int at[] = { CSIDL_PERSONAL, CSIDL_PROFILE, CSIDL_DESKTOPDIRECTORY }; static const wchar_t *sub[] = { L"", L"\\Downloads", L"" }, *name[] = { L"LeagueSkins-main", L"LeagueSkins", L"LeagueSkins-main\\LeagueSkins-main" };
+  for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { wchar_t d[MAX_PATH], q[MAX_PATH]; if (SHGetFolderPathW(0, at[i], 0, 0, d) == S_OK && _snwprintf_s(q, MAX_PATH, _TRUNCATE, L"%s%s\\%s\\skins", d, sub[i], name[j]) > 0 && is_there(q)) { wcscpy_s(packs, MAX_PATH, q); return; } }
+}
+// Finds a skin there: 0 nothing, 1 its file, 2 only the champion's folder. With `open`, File Explorer shows it; nothing is run or changed.
+int32_t vt_pack(uint32_t id, int32_t open) {
+  if (!packs[0]) return 0; wchar_t champ[MAX_PATH], dir[MAX_PATH], file[MAX_PATH], arg[MAX_PATH + 16]; int kind = 1;
+  if (_snwprintf_s(champ, MAX_PATH, _TRUNCATE, L"%s\\%u", packs, id / 1000) < 0 || !is_there(champ)) return 0;
+  if (_snwprintf_s(dir, MAX_PATH, _TRUNCATE, L"%s\\%u", champ, id) < 0) return 0;
+  if (!is_there(dir)) {
+    wchar_t all[MAX_PATH]; WIN32_FIND_DATAW f; int hit = 0; if (_snwprintf_s(all, MAX_PATH, _TRUNCATE, L"%s\\*", champ) < 0) return 0;
+    HANDLE h = FindFirstFileW(all, &f); if (h != INVALID_HANDLE_VALUE) { do { if (f.cFileName[0] != '.' && _snwprintf_s(dir, MAX_PATH, _TRUNCATE, L"%s\\%s\\%u", champ, f.cFileName, id) > 0 && is_there(dir)) { hit = 1; break; } } while (FindNextFileW(h, &f)); FindClose(h); }
+    if (!hit) { kind = 2; wcscpy_s(dir, MAX_PATH, champ); }
+  }
+  if (!open) return kind;
+  int whole = kind == 1 && _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%s\\%u.fantome", dir, id) > 0 && is_there(file);
+  _snwprintf_s(arg, MAX_PATH + 16, _TRUNCATE, whole ? L"/select,\"%s\"" : L"\"%s\"", whole ? file : dir);
+  ShellExecuteW(hwnd, L"open", L"explorer.exe", arg, 0, SW_SHOWNORMAL); return kind;
+}
+
 void vt_close(void) { if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh); fh = INVALID_HANDLE_VALUE; }
 
 static const uint8_t names[] = {

@@ -95,6 +95,6 @@ It looks for the toolchain in `%USERPROFILE%\.blood` (`toolchain\bin`, `llvm\bin
 | `tools/` | Python scripts behind `names.zst` (clip names, from CommunityDragon's public hash lists, which state no licence) |
 | `tools/icon.ps1` | Draws the icon |
 
-Other options: `--skin ID`, `--body NAME`, `--anim NAME`, `--fx NAME`, `--time S`, `--shot FILE.bmp`, `--check FILE`, `--bench FILE`.
+Other options: `--skins FOLDER` (a LeagueSkins collection), `--skin ID`, `--body NAME`, `--anim NAME`, `--fx NAME`, `--time S`, `--shot FILE.bmp`, `--check FILE`, `--bench FILE`.
 
 The file readers were written for this project; no parser code was copied. Vitrine isn't endorsed by Riot Games.

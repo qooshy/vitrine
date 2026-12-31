@@ -15,6 +15,11 @@ pub struct Launch { effect: u32, role: Role, at: f32, until: f32, bone: u32, tri
 
 /// The passive, after the four abilities, the basic attack and the critical one.
 pub const PASSIVE: i32 = 6
+pub const ATTACK: i32 = 4
+pub const CRIT: i32 = 5
+pub const EMOTE: i32 = 7
+/// How effect names call a basic attack.
+fn is_attack(w: str) -> bool { w == "ba" || w == "aa" || w == "attack" || w == "basicattack" || w == "autoattack" }
 
 /// 0 to 3 for Q W E R, 4 basic attack, 5 critical; -1 when the animation isn't an attack or spell.
 fn spell_slot(n: str) -> i32 {
@@ -159,17 +164,26 @@ fn Scene.span_of(s: Scene, h: u32) -> (f32, f32) {
     (waits[waits.len() * 3 / 4], end)
 }
 
+/// Whose records to read: a critical hit without its own flies like a plain attack.
+fn Scene.record_of(s: Scene, slot: i32) -> i32 {
+    if slot == CRIT { for c in s.casts { if c.slot == CRIT { return CRIT } }; return ATTACK }
+    slot
+}
 /// The effects that belong to an ability: the missile and hit its spell records name, and others by their names.
 fn Scene.cast_effects(s: Scene, slot: i32, turn: u32, way: str) -> Vec<(Role, u32, u64)> {
     let vfx = key("VfxSystemDefinitionData")
     let (missile, hit): (u32, u32) = (0, 0)
+    let from = s.record_of(slot)
     for c in s.casts {
-        if c.slot != slot { continue }
+        if c.slot != from { continue }
         let a = s.keys.lookup(c.missile) ?? 0
         let b = s.keys.lookup(c.hit) ?? 0
         if a != 0 && missile == 0 && !c.name.contains("return") && !s.is_dummy(a) { if s.props.find(a) is .Some(o) { if o.cls == vfx { missile = a } } }
         if b != 0 && hit == 0 && !s.is_dummy(b) { if s.props.find(b) is .Some(o) { if o.cls == vfx { hit = b } } }
     }
+    // Jinx's attacks are her Q: their effects carry its letter.
+    let lent = ""
+    if slot == ATTACK || slot == CRIT { for e in s.effects { if e.hash == missile && missile != 0 { let k = slot_in(e.lower); if k >= 0 && k < 4 { lent = ["q", "w", "e", "r"][k.to_u64()] } } } }
     let best: Vec<(Role, u32, u64)> = []
     if missile != 0 { best.push((.Fly, missile, 0)) }
     if hit != 0 && hit != missile { best.push((.Hit, hit, 0)) }
@@ -180,6 +194,8 @@ fn Scene.cast_effects(s: Scene, slot: i32, turn: u32, way: str) -> Vec<(Role, u3
         let role: Option<Role> = .None
         let cost: u64 = 1
         let skip = false
+        let sharp = false
+        let odd = false
         for i in 0..words.len() {
             let w = words[i]
             if w.len() == 0 { continue }
@@ -187,11 +203,13 @@ fn Scene.cast_effects(s: Scene, slot: i32, turn: u32, way: str) -> Vec<(Role, u3
             if is_side(w) || bare(w) == "sound" || bare(w) == "sfx" { skip = true; break }
             if !seen {
                 if i == 0 { continue }
-                if w == letter { seen = true } else if w.len() == 2 && w.starts_with(letter) && slot < 4 && w.ends_with("$turn") { seen = true; if turn == 1 { cost += 1 } } else if slot >= 4 && w == "attack" { seen = true }
-                if seen && turn > 1 && w == letter { cost += 6 }
+                if w == letter { seen = true } else if w.len() == 2 && w.starts_with(letter) && slot < 4 && w.ends_with("$turn") { seen = true; if turn == 1 { cost += 1 } } else if (slot == ATTACK || slot == CRIT) && is_attack(w) { seen = true } else if slot == CRIT && w == "crit" { seen = true; sharp = true }
+                if seen && turn > 1 && w == letter && slot < 4 { cost += 6 }
+                // "R_attack" is what an ability adds to attacks, not the attack.
+                if !seen && (slot == ATTACK || slot == CRIT) && w.len() == 1 && "qwerp".contains(w) && w != lent { skip = true; break }
                 continue
             }
-            if w == "crit" { if slot == 5 { continue }; skip = true; break }
+            if w == "crit" { if slot == CRIT { sharp = true; continue }; skip = true; break }
             // A later word can be the telling one: "aoe_gather" builds up, "aoe_explode" goes off.
             if role is .Some(.Area) { if w == "gather" || w == "windup" { role = .Some(.Tell); continue }; if w.starts_with("explo") || w == "impact" || w == "detonate" { role = .Some(.Blast); continue }; if w == "idle" || w == "loop" { role = .Some(.Left); continue } }
             // "mis_beam" is a beam that the game happens to launch as a missile.
@@ -204,11 +222,17 @@ fn Scene.cast_effects(s: Scene, slot: i32, turn: u32, way: str) -> Vec<(Role, u3
             if way.len() > 2 && way.contains(w) { continue }
             // Years and numbers tell versions apart, not spells; levels and upgrades are later stages.
             if all_digits(w) { cost += 1; continue }
+            if (slot == ATTACK || slot == CRIT) && (w == "trail" || w == "trails") { continue }
+            odd = true
             cost += if w.starts_with("lv") || w.contains("upgrad") { 14 } else { 10 }
         }
         if skip || !seen { continue }
+        // A critical hit's own effect before the plain attack's.
+        if slot == CRIT && !sharp { cost += 12 }
         // Without a telling word it is the spell's own body: "W_2", "E_Cone", "R_Storm".
         let r = role ?? .Main
+        // Of an attack, "BA_DoubleAttack" is a special one, unlike "BA_trail".
+        if odd && r == .Main && (slot == ATTACK || slot == CRIT) { continue }
         if s.kids.contains(e.hash) { continue }
         // A name with much more to say is a special case, not the spell itself.
         if cost > 26 { continue }
@@ -225,15 +249,16 @@ fn Scene.stage(mut s: Scene) needs { Win } {
     s.acts.clear()
     s.tail = 0.0
     let slot = s.slot
-    if slot < 0 || s.clip.length <= 0.0 { return }
+    if slot < 0 || slot == EMOTE || s.clip.length <= 0.0 { return }
     let way = if s.skill >= 0 { s.skills[s.skill.to_u64()].ways[s.way].name.clone() } else { "" }
     let turn = if s.skill >= 0 { turn_of("spell_${s.skills[s.skill.to_u64()].ways[s.way].name.replace(" ", "_")}") } else { turn_of(s.motions[s.motion.to_u64()].lower) }
     let best = s.cast_effects(slot, turn, way)
     if best.len() == 0 { return }
     let main: Option<Cast> = .None
     let fly: Option<Cast> = .None
+    let from = s.record_of(slot)
     for c in s.casts {
-        if c.slot != slot { continue }
+        if c.slot != from { continue }
         if main is .None { main = .Some(c.clone()) }
         if fly is .None { for b in best { if b.0 == .Fly && b.2 == 0 && (s.keys.lookup(c.missile) ?? 0) == b.1 { fly = .Some(c.clone()) } } }
     }

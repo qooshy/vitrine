@@ -2,7 +2,7 @@ namespace vitrine
 
 // Animations are a tree: a spell is often a sequence (windup, loop, winddown), layers for
 // parts of the body, a pick of variants, or a choice by state. This plays such a tree as one
-// timeline, says which ability each animation belongs to, and makes the Q W E R buttons.
+// timeline, says which ability each animation belongs to, and makes the buttons for attacks and Q W E R.
 
 /// How a clip is made of others.
 pub const ONE_CLIP: u8 = 0
@@ -372,6 +372,8 @@ fn Scene.read_slots(mut s: Scene) needs { Win } {
         if slot < 4 { slot = if slot >= 0 || !is_passing(n) { slot_named(n, order) } else { -1 } }
         if slot < 0 && !is_passing(n) { for k in s.marks { if slot < 0 && k.0 == s.motions[i].hash && k.1 < 4 && !named[k.1.to_u64()] && !is_social(n) { slot = k.1 } } }
         if slot >= 4 && number_of(n) >= 0 { slot = slot_named(n, order) }
+        // The step from an attack into a walk is no attack.
+        if slot >= 4 && is_passing(n) { slot = -1 }
         s.motions[i].slot = slot
     }
     for _n in 0..3u64 {
@@ -411,8 +413,10 @@ fn angle_of(w: str) -> Option<f32> {
     if v == 10000.0 { .None } else if t.starts_with("-") || v == 0.0 || v >= 15.0 { .Some(v.to_f32()) } else { .None }
 }
 
-/// Puts together the ways to play one ability from the animations that belong to it.
-fn Scene.ways_of(s: Scene, slot: i32) -> Vec<Way> {
+/// A clip that only gathers others: "BasicAttacks", "AttackSelector", or one without a name.
+fn is_bunch(n: str) -> bool { n.starts_with("0x") || n.ends_with("attacks") || n.ends_with("selector") }
+/// The animations to choose from for an ability or an attack.
+fn Scene.pool_of(s: Scene, slot: i32) -> Vec<u64> {
     let pool: Vec<u64> = []
     for i in 0..s.motions.len() { if s.motions[i].slot == slot && !is_passing(s.motions[i].lower) { pool.push(i) } }
     // Some abilities borrow a move: LeBlanc's R is cast like her Q.
@@ -422,14 +426,123 @@ fn Scene.ways_of(s: Scene, slot: i32) -> Vec<Way> {
     for i in pool {
         let how = s.motions[i].how
         if how == ONE_CLIP { continue }
+        // The attacks inside "BasicAttacks" or a clip without a name are what is worth choosing from.
+        if (slot == ATTACK || slot == CRIT) && is_bunch(s.motions[i].lower) { continue }
         let open = how == ONE_OF || (how == BY_STATE && s.motions[i].state.1.ty != 255)
         let some = false
         for h in s.motions[i].kids { let k = s.find_motion(h); if k < 0 { continue }; if open && pool.contains(k.to_u64()) { some = true } else { let _ = gone.insert(k.to_u64()) } }
         if open && some { let _ = gone.insert(i) }
     }
+    pool.retain { i => !gone.contains(i) }
+    pool
+}
+/// The ways to attack, or to land a critical hit, one per animation, with their rank: plain attacks, plain critical hits, special ones.
+fn Scene.attacks_of(s: Scene, slot: i32) -> Vec<(u64, Way)> {
+    let word = if slot == CRIT { "crit" } else { "attack" }
     let groups: Vec<(str, Vec<Named>)> = []
-    for i in pool {
-        if gone.contains(i) { continue }
+    for i in s.pool_of(slot) {
+        let n = s.motions[i].lower.replace("critical_attack", "crit").replace("basicattack", "attack").replace("baseattack", "attack").replace("attacks_", "attack_")
+        // Clips lent from other games and champions, and pieces without a name.
+        if is_bunch(n) || n.starts_with("tft") || n.contains(".") || !n.contains(word) { continue }
+        let p = n.split(word)
+        let name = "${p[0].replace("_", " ").trim()} $word".trim().clone()
+        let role: u8 = 0
+        let skip = false
+        for w in p[p.len() - 1].split("_") {
+            if w.len() == 0 || w == "base" { continue }
+            // One clip per direction: straight ahead is enough.
+            if angle_of(w) is .Some(a) { if a != 0.0 { skip = true }; continue }
+            if w == "lower" || w == "upper" || w == "arms" || w.contains("90") || w.contains("180") || w.contains("179") { skip = true; break }
+            let r: u8 = if w == "hit" { 2 } else if w == "settle" { 3 } else { part_word(w) }
+            if r != 0 { role = r; continue }
+            name.push(" ")
+            name.push(if w.len() == 2 && w.starts_with("0") { w[1..2].clone() } else { w.clone() })
+        }
+        if skip { continue }
+        let found = false
+        for g in mut groups { if g.0 == name { g.1.push(Named { name: n.clone(), at: i, role }); found = true } }
+        if !found { groups.push((name, [Named { name: n.clone(), at: i, role }])) }
+    }
+    let out: Vec<(u64, Way)> = []
+    let names: Vec<str> = []
+    for g in groups { names.push(g.0.clone()) }
+    for g in groups {
+        let parts: Vec<(u64, u8)> = []
+        // A whole swing needs no pieces; otherwise it is windup, hit and recovery.
+        for b in g.1 { if b.role == 0 && parts.len() == 0 { parts.push((b.at, 0)) } }
+        if parts.len() == 0 {
+            let begun = false
+            for r in [1u8, 2, 3] { let one = false; for b in g.1 { if b.role == r && !one { one = true; if r < 3 { begun = true }; parts.push((b.at, 0)) } } }
+            if !begun { continue }
+        }
+        // "attack 1a" is one of the variants "attack 1" picks from.
+        let last = g.0.len() - 1
+        if g.0.len() > word.len() + 2 && g.0.starts_with(word) && !all_digits(g.0[last..last + 1]) && all_digits(g.0[last - 1..last]) { let whole = false; for o in names { if o == g.0[0..last] { whole = true } }; if whole { continue } }
+        // "attack 2" before "attack 2 ult" before "passive attack".
+        let rest = if g.0.starts_with(word) { g.0[word.len()..g.0.len()].trim().clone() } else { "" }
+        let rank: u64 = if !g.0.starts_with(word) { 300 } else if rest.len() == 0 { 0 } else if all_digits(rest) { 1 + (std.num.parse_u64(rest) ?? 0) } else { 100 + rest.len() }
+        if slot == CRIT { rank += 50 }
+        out.push((rank, Way { name: g.0.clone(), parts: move parts }))
+    }
+    out
+}
+/// Everything the attack button goes through.
+fn Scene.swings(s: Scene) -> Vec<Way> {
+    let out = s.attacks_of(ATTACK)
+    let crits = s.attacks_of(CRIT)
+    // Some champions swing the same way for a critical hit; only its effects differ.
+    if crits.len() == 0 && out.len() > 0 {
+        let plain = s.cast_effects(ATTACK, 1, "")
+        let own = false
+        for a in s.cast_effects(CRIT, 1, "") { let same = false; for b in plain { if b.1 == a.1 { same = true } }; if !same { own = true } }
+        let first: u64 = 0
+        for i in 0..out.len() { if out[i].0 < out[first].0 { first = i } }
+        if own { crits.push((50, Way { name: "crit", parts: out[first].1.parts.clone() })) }
+    }
+    for c in crits { out.push((c.0, c.1.clone())) }
+    out.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.name.cmp(b.1.name) } }
+    let ways: Vec<Way> = []
+    for w in out { if ways.len() < 12 { ways.push(w.1.clone()) } }
+    ways
+}
+/// The emotes in the order of their keys, Ctrl+1 to Ctrl+4: joke, taunt, dance, laugh. A few skins have a fifth.
+fn Scene.emotes_of(s: Scene) -> Vec<Way> {
+    let ways: Vec<Way> = []
+    for e in ["joke", "taunt", "dance", "laugh"] {
+        let at = s.find_motion(key(e))
+        // Aphelios only has "laugh_a" to "laugh_e"; the shortest name is the plainest.
+        if at < 0 {
+            let best: u64 = 1000
+            for i in 0..s.motions.len() {
+                let n = s.motions[i].lower
+                if !n.starts_with(e) || is_passing(n) || part_word(last_word(n)) != 0 || n.contains("upper") || n.contains("lower") { continue }
+                if n.len() < best { best = n.len(); at = i.to_i32() }
+            }
+        }
+        if at < 0 { continue }
+        let parts: Vec<(u64, u8)> = [(at.to_u64(), 0)]
+        // A single clip can have its start and end beside it.
+        if s.motions[at.to_u64()].how == ONE_CLIP {
+            for w in ["in", "intro", "start"] { let k = s.find_motion(key("${e}_$w")); if k >= 0 { parts = [(k.to_u64(), 0), (at.to_u64(), 0)]; break } }
+            let k = s.find_motion(key("${e}_out"))
+            if k >= 0 { parts.push((k.to_u64(), 0)) }
+        }
+        ways.push(Way { name: e.clone(), parts: move parts })
+    }
+    for w in ["toggle", "ctrl5toggle", "toggle_base", "ctrl5_1", "transform"] {
+        let k = s.find_motion(key(w))
+        if k < 0 { continue }
+        // Viego's is one of several states, picked by a clip without a name.
+        for i in 0..s.motions.len() { if s.motions[i].how != ONE_CLIP && s.motions[i].kids.contains(key(w)) { k = i.to_i32(); break } }
+        ways.push(Way { name: if w == "transform" { "transform" } else { "toggle" }, parts: [(k.to_u64(), 0)] })
+        break
+    }
+    ways
+}
+/// Puts together the ways to play one ability from the animations that belong to it.
+fn Scene.ways_of(s: Scene, slot: i32) -> Vec<Way> {
+    let groups: Vec<(str, Vec<Named>)> = []
+    for i in s.pool_of(slot) {
         let n = s.motions[i].lower.clone()
         let tail = n.clone()
         for w in ["spell1", "spell2", "spell3", "spell4", "ult"] { if n.contains(w) { let p = n.split(w); tail = p[p.len() - 1].clone(); break } }
@@ -485,15 +598,17 @@ fn Scene.read_effect_slots(mut s: Scene) {
     for e in mut s.effects {
         e.slot = slot_in(e.lower)
         if e.slot < 0 { e.slot = known.lookup(e.hash) ?? -1 }
+        if e.slot < 0 { for w in e.lower.split("_") { if is_attack(w) && e.slot < 0 { e.slot = ATTACK }; if w == "crit" { e.slot = CRIT } } }
     }
 }
-/// The buttons: Q W E R, and the passive when it has effects of its own.
+/// The buttons: attack, Q W E R, the passive when it has effects of its own, and emotes.
 fn Scene.read_skills(mut s: Scene) {
     s.skills.clear()
     s.read_effect_slots()
-    for slot in [0i32, 1, 2, 3, PASSIVE] {
+    for slot in [ATTACK, 0i32, 1, 2, 3, PASSIVE, EMOTE] {
         let k: i32 = slot
-        let ways = if k == PASSIVE { [] } else { s.ways_of(k) }
+        let ways = if k == PASSIVE { [] } else if k == ATTACK { s.swings() } else if k == EMOTE { s.emotes_of() } else { s.ways_of(k) }
+        if ways.len() == 0 && (k == ATTACK || k == EMOTE) { continue }
         // A spell without a move of its own is cast while standing.
         if ways.len() == 0 { if s.cast_effects(k, 1, "").len() == 0 { continue }; ways.push(Way { name: "", parts: [] }) }
         s.skills.push(Skill { slot: k, ways: move ways })
@@ -503,6 +618,7 @@ fn Scene.read_skills(mut s: Scene) {
 pub fn Scene.play_skill(mut s: Scene, i: u64, way: u64) needs { Win } {
     if i >= s.skills.len() { return }
     let slot = s.skills[i].slot
+    if slot == ATTACK && s.skills[i].ways[way % s.skills[i].ways.len()].name.contains("crit") { slot = CRIT }
     let parts = s.skills[i].ways[way % s.skills[i].ways.len()].parts.clone()
     if s.solo >= 0 { s.systems.clear(); s.solo = -1; s.start() }
     s.skill = i.to_i32()

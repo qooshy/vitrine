@@ -423,17 +423,19 @@ fn Ui.draw_right(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
 
 pub fn Ui.track(_u: Ui, k: f32, w: f32, h: f32) -> Box4 { Box4 { x: (LEFT_W + 72.0) * k, y: h - 40.0 * k, w: (w - (LEFT_W + RIGHT_W + 432.0) * k).max(40.0 * k), h: 16.0 * k } }
 
-fn letter_of(slot: i32) -> str { match slot { 0 => "Q", 1 => "W", 2 => "E", 3 => "R", PASSIVE => "P", _ => "" } }
+fn letter_of(slot: i32) -> str { match slot { 0 => "Q", 1 => "W", 2 => "E", 3 => "R", ATTACK | CRIT => "A", PASSIVE => "P", EMOTE => "M", _ => "" } }
 
 /// The abilities as square buttons above the timeline. Another click on the same one plays its next variant.
 fn Ui.draw_skills(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
     if s.skills.len() == 0 { return }
-    let k = p.k
+    // In a narrow window the buttons shrink to fit between the panels.
+    let room = w - (LEFT_W + RIGHT_W + 16.0) * p.k
+    let k = p.k.min(room / (s.skills.len().to_f32() * 48.0))
     let size = 40.0 * k
     let step = 48.0 * k
     let wide = s.skills.len().to_f32() * step - 8.0 * k
-    let x = (LEFT_W * k + (w - RIGHT_W * k)) * 0.5 - wide * 0.5
-    let y = h - 112.0 * k
+    let x = (LEFT_W * p.k + (w - RIGHT_W * p.k)) * 0.5 - wide * 0.5
+    let y = h - 72.0 * p.k - size
     for i in 0..s.skills.len() {
         let b = Box4 { x, y, w: size, h: size }
         let over = u.spot(b, .Cast(i.to_u32()))
@@ -441,10 +443,18 @@ fn Ui.draw_skills(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
         p.fill(b, 9.0 * k, if on { GOLD } else if over { PICK } else { 0xe030_262a })
         let ways = s.skills[i].ways.len()
         let t = letter_of(s.skills[i].slot)
-        let _ = p.text(2, x + (size - p.measure(2, t)) * 0.5, y + (if ways > 1 { 25.0 } else { 27.0 }) * k, size, t, if on { PANEL } else { INK })
+        let (ink, back) = if on { (PANEL, GOLD) } else { (INK, if over { PICK } else { 0xff30_262a }) }
+        if s.skills[i].slot == EMOTE {
+            // A smile, as E is taken: the mouth is a disc with another one laid over its upper part.
+            let (fx, fy) = (x + 11.0 * k, y + 8.0 * k)
+            p.fill(Box4 { x: fx, y: fy, w: 18.0 * k, h: 18.0 * k }, 9.0 * k, ink)
+            p.fill(Box4 { x: fx + 4.0 * k, y: fy + 5.0 * k, w: 10.0 * k, h: 10.0 * k }, 5.0 * k, back)
+            p.fill(Box4 { x: fx + 3.5 * k, y: fy + 3.5 * k, w: 11.0 * k, h: 9.0 * k }, 4.5 * k, ink)
+            for e in [5.0f32, 10.5] { p.fill(Box4 { x: fx + e * k, y: fy + 5.0 * k, w: 2.5 * k, h: 3.5 * k }, 1.2 * k, back) }
+        } else { let _ = p.text(2, x + (size - p.measure(2, t)) * 0.5, y + (if ways > 1 { 25.0 } else { 27.0 }) * k, size, t, ink) }
         // One dot per variant, the current one bright.
         if ways > 1 {
-            let gap = 5.0 * k
+            let gap = (38.0 / ways.to_f32()).min(5.0) * k
             let dx = x + (size - ways.to_f32() * gap + 2.0 * k) * 0.5
             for n in 0..ways { p.fill(Box4 { x: dx + n.to_f32() * gap, y: y + 32.0 * k, w: 3.0 * k, h: 3.0 * k }, 1.5 * k, if on { if n == s.way { PANEL } else { 0x6018_1214 } } else { FAINT }) }
         }
@@ -452,7 +462,9 @@ fn Ui.draw_skills(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
     }
     if s.skill >= 0 && s.solo < 0 {
         let q = s.skills[s.skill.to_u64()].ways[s.way].name.clone()
-        if q.len() > 0 { let _ = p.text(0, x + 2.0 * k, y + 25.0 * k, 160.0 * k, q, DIM) }
+        // Beside the buttons, or above them where a panel is in the way.
+        let long = p.measure(0, q)
+        if x + long + 10.0 * k < w - RIGHT_W * p.k { let _ = p.text(0, x + 2.0 * k, y + 25.0 * k, 160.0 * k, q, DIM) } else if q.len() > 0 { let _ = p.text(0, x - wide * 0.5 - long * 0.5, y - 8.0 * k, long + 4.0, q, DIM) }
     }
 }
 fn Ui.button(mut u: Ui, mut p: Paint, x: f32, y: f32, label: str, act: Act, on: bool) -> f32 {

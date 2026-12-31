@@ -134,8 +134,12 @@ fn measure(mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, mut known:
     out.parts[7] = look
 
     // Each ability button and variant, where it is more than one animation played above.
+    // Attacks and emotes go first, as what follows starts from the pose the last ability leaves.
     look = 5
-    for k in 0..s.skills.len() {
+    let turns: Vec<u64> = []
+    for k in 0..s.skills.len() { if is_extra(s.skills[k].slot) { turns.push(k) } }
+    for k in 0..s.skills.len() { if !is_extra(s.skills[k].slot) { turns.push(k) } }
+    for k in turns {
         for n in 0..s.skills[k].ways.len() {
             let w1 = s.skills[k].ways[n].clone()
             look = mix(mix_s(look, w1.name), (s.skills[k].slot + 1).to_u64())
@@ -144,7 +148,12 @@ fn measure(mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, mut known:
             s.systems.clear()
             s.level()
             s.play_skill(k, n)
-            let laps = (s.length() * 10.0).to_u64() + 1
+            let extra = is_extra(s.skills[k].slot)
+            if extra { for q in s.acts { look = mix_f(mix(look, q.effect.to_u64()), [q.at, q.until, q.trip, q.reach]) } }
+            // An attack of one animation was drawn above; what it launches is all that can differ.
+            if extra && w1.parts.len() == 1 && s.motions[w1.parts[0].0].slot == s.slot { continue }
+            // Emotes can last twenty seconds; four show their effects at work.
+            let laps = (if extra { s.length().min(4.0) } else { s.length() } * 10.0).to_u64() + 1
             for t in 0..laps { s.advance(0.1); if t % 4 == 1 { s.draw(front, view, mut v, mut w) } }
             let x = take(tape)
             look = mix(look, still(x))
@@ -178,6 +187,9 @@ fn measure(mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, mut known:
 }
 fn Unit.fault(mut u: Unit, why: str) { u.counts[3] += 1; u.notes.push(why.clone()) }
 fn Unit.new(id: u32, body: str) -> Unit { Unit { id, body: body.clone(), stamp: 0, ms: 0.0, parts: Vec.filled(PARTS.len(), 0), counts: Vec.filled(COUNTS.len(), 0), notes: [] } }
+
+/// The buttons beside the abilities: attack and emotes.
+fn is_extra(slot: i32) -> bool { slot == ATTACK || slot == EMOTE }
 
 /// One skin of the game on one body.
 fn check_skin(mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, mut known: Known, alias: str, body: str, id: u32) -> Unit needs { Win, Disk } {

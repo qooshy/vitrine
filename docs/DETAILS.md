@@ -48,6 +48,8 @@ The buttons under the champion play whole abilities. Vitrine builds them for eac
 - **The tree:** many spells are a sequence (windup, loop, winddown), layers over parts of the body, a pick of variants, or a choice by state. Vitrine plays these as the game does, with a short blend between steps, and includes the effects hung on the whole sequence. A loop is held for about two seconds. The same tree makes the combined animations in the list.
 - **Order:** `Spell1` to `Spell4` are usually Q W E R, but not for all: Cho'Gath's Q is `Spell4`. The records say so, and some of them are leftovers, so Vitrine follows a swap only if it fits with the others and the sounds and effects the animations start don't name another ability.
 - **Variants:** animations such as `Spell1_Dash` or `Spell3B` become further clicks on the same button. Turns, runs and one-clip-per-angle versions are left out. The names are Riot's own, so some variants are odd ones.
+- **Attacks:** A has one step per attack animation, plain ones first, then the critical hit, then those for ults, passives and towers. A champion without an animation for it (Jinx, Yasuo) swings as usual with the critical hit's own effects; one without either has no critical step.
+- **Emotes** follow the game's keys, Ctrl+1 to Ctrl+4. About 20 older champions have no joke animation. The fifth is the `Toggle` or `Transform` animation of skins such as Revenant Reign Viego and Immortalized Legend Ahri; whether `Transform` is on Ctrl+5 in the game isn't in the files.
 - **Charged spells** go off when they are let go, others with the cast.
 - **No animation:** some abilities have none (Garen's W), so the champion stands while the effects play.
 

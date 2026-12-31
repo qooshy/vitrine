@@ -1,0 +1,23 @@
+# Security
+
+## What Vitrine does
+
+- Opens League of Legends files for reading only. It never writes to the game folder.
+- Doesn't open, read or change the game's process, and doesn't touch Riot Vanguard.
+- Makes no network connections. The exe does list `WS2_32.dll`, because Blood's standard library links it, but Vitrine's code never uses it.
+- Writes a file only when you ask on the command line, with `--shot`, `--check`, `--bench`, `--list` or `--startup`.
+- Doesn't need administrator rights.
+
+## Check your download
+
+Get the exe only from this repository's [releases](https://github.com/qooshy/vitrine/releases). Each one lists a SHA-256 hash. Compare it with yours:
+
+```powershell
+Get-FileHash .\Vitrine.exe -Algorithm SHA256
+```
+
+The exe isn't code-signed, so Windows may warn that the publisher is unknown. You don't have to trust it: build the tagged source with `.\build.ps1` instead. With the same tool versions the result was byte-for-byte the same as the released exe.
+
+## Report a problem
+
+Please use [private reporting](https://github.com/qooshy/vitrine/security/advisories/new) rather than a public issue. Only the latest release gets fixes.

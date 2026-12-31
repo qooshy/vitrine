@@ -1,7 +1,109 @@
 namespace vitrine
 
-/// The champion's own body first, then its pets, summons and forms.
+/// Shows a skin as the game has it.
 fn select(mut u: Ui, mut s: Scene, id: u32, body: str) needs { Win } {
+    s.over = .None
+    u.mod_path = ""
+    u.mod_name = ""
+    u.mod_skins.clear()
+    show(mut u, mut s, id, body)
+}
+/// Opens a mod and shows the skin it changes, with the game's files under it.
+fn use_mod(mut u: Ui, mut s: Scene, path: str, name: str) needs { Win } {
+    u.mod_path = path.clone()
+    u.mod_name = name.clone()
+    u.mod_skins.clear()
+    u.note = ""
+    u.trouble.clear()
+    s.over = .None
+    let o = open_mod(path) catch { Bad { why } => { refuse(mut u, mut s, if u.english { "$name can't be opened: $why." } else { "$name ne peut pas \u{ea}tre ouvert : $why." }); return } }
+    if name.len() == 0 { u.mod_name = o.name.clone() }
+    let at: i32 = -1
+    for w in o.wads { if at < 0 { at = u.champ_of(w[0..w.len() - 11].clone()) } }
+    if at < 0 {
+        let list = ""
+        for w in o.wads { if list.len() > 0 { list.push(", ") }; list.push(w) }
+        let n = u.mod_name.clone()
+        refuse(mut u, mut s, if u.english { "$n changes no champion, so there is no skin to show. It changes: $list." } else { "$n ne change aucun champion : rien \u{e0} afficher. Il change : $list." })
+        return
+    }
+    let champ = u.champs[at.to_u64()].id
+    let alias = u.champs[at.to_u64()].alias.clone()
+    u.mod_skins = o.skins(alias)
+    let bare = u.mod_skins.len() == 0
+    s.over = .Some(move o)
+    let pick: u32 = 0
+    if bare {
+        // No skin is defined anew: the one whose own files are replaced is meant.
+        let found = false
+        for i in 0..u.champs[at.to_u64()].skins.len() { let n = u.champs[at.to_u64()].skins[i].id % 1000; if s.touched(alias, n) { pick = n; found = true; break } }
+        if !found { u.trouble.push(if u.english { "Vitrine couldn't tell which skin this mod is for, so it shows the default one." } else { "Vitrine ne sait pas quel skin ce mod remplace : voici celui par d\u{e9}faut." }) }
+    } else { pick = u.mod_skins[0] }
+    let first = u.trouble.clone()
+    show(mut u, mut s, champ * 1000 + pick, "")
+    for t in first { u.trouble.push(t.clone()) }
+    if s.over is .Some(q) { for t in q.skipped { u.trouble.push(if u.english { "Not shown: $t." } else { "Non affich\u{e9} : $t." }) } }
+    // Animations are read one by one later, so the absent ones are looked for now.
+    let gone: u64 = 0
+    for i in 0..s.motions.len() { let f = s.motions[i].file; if !s.has(f) { gone += 1 } }
+    if gone > 0 { u.trouble.push(if u.english { "$gone of ${s.motions.len()} animations are missing from the mod and from the game." } else { "$gone animations sur ${s.motions.len()} manquent dans le mod et dans le jeu." }) }
+    if s.over is .Some(_) { if s.used.len() == 0 && !(s.model is .None) { u.trouble.push(if u.english { "Nothing in this mod changes the champion's look here." } else { "Rien dans ce mod ne change l'apparence du champion ici." }) } }
+}
+/// Clears the stage and says why there is nothing on it.
+fn refuse(mut u: Ui, mut s: Scene, why: str) needs { Win } {
+    s.over = .None
+    s.clear()
+    u.skin = 0
+    u.pack = false
+    u.note = why.clone()
+    u.filter()
+    Win.title("Vitrine")
+}
+/// Turns newly lost files into sentences; a few are named, the rest counted.
+fn Ui.tell(mut u: Ui, s: Scene) {
+    if s.over is .None || u.told == s.lost.len() { return }
+    let from = u.told
+    u.told = s.lost.len()
+    for i in from..s.lost.len() {
+        let l = s.lost[i]
+        if i < 4 { u.trouble.push("${s.file_name(l.0)}: ${plain(l.1)}") }
+        if i == 4 { u.trouble.push("") }
+    }
+    if s.lost.len() > 4 {
+        let n = s.lost.len() - 4
+        let line = if u.english { "and $n more files that are missing or can't be read" } else { "et $n autres fichiers manquants ou illisibles" }
+        for i in 0..u.trouble.len() { if u.trouble[i].len() == 0 || u.trouble[i].starts_with("and ") || u.trouble[i].starts_with("et ") { u.trouble[i] = line.clone(); break } }
+    }
+}
+fn Ui.read_own(mut u: Ui) needs { Win } {
+    let b = Vec.zeroed_u8(800)
+    let n = Win.local(mut b).to_u64()
+    let folder = std.text.from_utf8_lossy(b[0..n]).replace("\\", "/")
+    if u.local.len() > 0 { folder = u.local.replace("\\", "/") }
+    let r = read_magnolia(folder, u.english)
+    let all: Vec<Own> = []
+    for o in u.own { if o.champ == "*" { all.push(Own { name: o.name.clone(), lower: o.lower.clone(), champ: "*", path: o.path.clone(), on: false }) } }
+    for o in r.0 { all.push(Own { name: o.name.clone(), lower: o.lower.clone(), champ: o.champ.clone(), path: o.path.clone(), on: o.on }) }
+    u.own = move all
+    u.own_note = r.1.clone()
+}
+/// A file dropped on the window, chosen in the dialog or named on the command line.
+fn take_file(mut u: Ui, mut s: Scene, given: str) needs { Win } {
+    let path = given.replace("\\", "/")
+    if path.len() == 0 { return }
+    if u.source != 1 { u.source = 1; u.query = ""; u.left = 0.0; u.read_own() }
+    use_mod(mut u, mut s, path, "")
+    let bits = path.split("/")
+    if u.mod_name.len() == 0 { u.mod_name = bits[bits.len() - 1].clone() }
+    if u.note.starts_with(" ") { u.note = "${u.mod_name}${u.note}" }
+    let known = false
+    for o in u.own { if o.path == path { known = true } }
+    if !known { u.own.push(Own { name: u.mod_name.clone(), lower: fold(u.mod_name), champ: "*", path: path.clone(), on: false }) }
+    u.filter()
+}
+
+/// The champion's own body first, then its pets, summons and forms.
+fn show(mut u: Ui, mut s: Scene, id: u32, body: str) needs { Win } {
     let alias = ""
     let title = ""
     for i in 0..u.champs.len() {
@@ -16,12 +118,15 @@ fn select(mut u: Ui, mut s: Scene, id: u32, body: str) needs { Win } {
     let first = body.len() == 0 || std.text.ascii_lower_str(body) == std.text.ascii_lower_str(alias)
     let name = if first { alias.clone() } else { body.clone() }
     u.note = ""
+    u.trouble.clear()
+    u.told = 0
     s.load(alias, std.text.ascii_lower_str(name), id % 1000) catch { Bad { why } => u.note = why }
     u.bodies = [alias.clone()]
     for e in s.extras_of(alias) { u.bodies.push(e.clone()) }
     if (u.tab == 4 && u.bodies.len() < 2) || (u.tab == 3 && s.forms.len() == 0) { u.tab = 0 }
     u.skin = id
-    u.pack = Win.pack(id, 0) != 0
+    u.pack = s.over is .None && Win.pack(id, 0) != 0
+    if !(s.over is .None) { title = u.mod_name.clone() }
     u.body = move name
     if !keep { u.right = 0.0 }
     u.frame_model(s)
@@ -34,7 +139,7 @@ fn Ui.read_packs(mut u: Ui) needs { Win } {
     let b = Vec.zeroed_u8(800)
     let n = Win.packs_name(mut b).to_u64()
     u.packs = std.text.from_utf8_lossy(b[0..n])
-    u.pack = u.skin != 0 && Win.pack(u.skin, 0) != 0
+    u.pack = u.skin != 0 && u.mod_path.len() == 0 && Win.pack(u.skin, 0) != 0
 }
 fn act(mut u: Ui, mut s: Scene, a: Act) needs { Win } {
     match a {
@@ -51,10 +156,19 @@ fn act(mut u: Ui, mut s: Scene, a: Act) needs { Win } {
         .Reset => { u.look = u.fit; u.dist = u.fit_dist; u.yaw = 0.35; u.pitch = 0.16 }
         .Where => { if Win.packs_ask(if u.english { 1 } else { 0 }) == 1 { u.read_packs() }; u.mx = -1.0; u.my = -1.0; u.grab = .None }
         .Pack => { let _ = Win.pack(u.skin, 1) }
+        .Source(i) => { u.source = i; u.left = 0.0; if i == 1 { u.read_own() }; u.filter() }
+        .Mod(i) => { let o = u.own[i.to_u64()]; let path = o.path.clone(); let name = o.name.clone(); use_mod(mut u, mut s, path, name); u.filter() }
+        .ModSkin(n) => { let id = u.skin / 1000 * 1000 + n; show(mut u, mut s, id, "") }
+        .Browse => { let got = Win.ask_mod(if u.english { 1 } else { 0 }); u.mx = -1.0; u.my = -1.0; u.grab = .None; if got != 0 { let f = dropped_path(); take_file(mut u, mut s, f) } }
         .Clear => { u.query = ""; u.left = 0.0; u.filter() }
         _ => ()
     }
     s.dirty = true
+}
+fn dropped_path() -> str needs { Win } {
+    let b = Vec.zeroed_u8(3200)
+    let n = Win.dropped(mut b).to_u64()
+    std.text.from_utf8_lossy(b[0..n])
 }
 fn set_backdrop(mut u: Ui, mut s: Scene, i: u64) needs { Win } {
     u.backdrop = i
@@ -71,7 +185,7 @@ fn pick(mut u: Ui, mut s: Scene, i: u32) needs { Win } {
             if !(s.model is .None) { s.set_part(i.to_u64(), !show) }
         }
         3 => s.switch_form(i.to_u64())
-        _ => { let b = u.bodies[i.to_u64()].clone(); let id = u.skin; select(mut u, mut s, id, b) }
+        _ => { let b = u.bodies[i.to_u64()].clone(); let id = u.skin; show(mut u, mut s, id, b) }
     }
 }
 fn Scene.set_part(mut s: Scene, i: u64, on: bool) {
@@ -118,10 +232,11 @@ fn on_event(mut u: Ui, mut s: Scene, mut p: Paint, e: Event) -> bool needs { Win
         8 => match e.a {
             27 => act(mut u, mut s, .Clear)
             38 | 40 => step_skin(mut u, mut s, e.a == 40)
-            13 => { for r in u.rows.clone() { if r.kind > 0 { let id = u.champs[r.champ.to_u64()].skins[r.skin.to_u64()].id; select(mut u, mut s, id, ""); break } } }
+            13 => { for r in u.rows.clone() { if r.kind == 4 { act(mut u, mut s, .Mod(r.skin)); break }; if r.kind == 1 || r.kind == 2 { let id = u.champs[r.champ.to_u64()].skins[r.skin.to_u64()].id; select(mut u, mut s, id, ""); break } } }
             _ => ()
         }
         9 => if e.a == 1 { p.k = Win.scale(); let _ = Win.font(mut p.glyphs) }
+        16 => { let f = dropped_path(); take_file(mut u, mut s, f) }
         10 => return false
         _ => ()
     }
@@ -130,8 +245,17 @@ fn on_event(mut u: Ui, mut s: Scene, mut p: Paint, e: Event) -> bool needs { Win
 }
 /// Up and down arrows walk through the skins in the list.
 fn step_skin(mut u: Ui, mut s: Scene, down: bool) needs { Win } {
+    if u.source == 1 {
+        let list: Vec<u32> = []
+        for r in u.rows { if r.kind == 4 { list.push(r.skin) } }
+        let at: i64 = if down { -1 } else { list.len().to_i64() }
+        for i in 0..list.len() { if u.own[list[i].to_u64()].path == u.mod_path { at = i.to_i64() } }
+        at += if down { 1 } else { -1 }
+        if at >= 0 && at < list.len().to_i64() { act(mut u, mut s, .Mod(list[at.to_u64()])) }
+        return
+    }
     let ids: Vec<u32> = []
-    for r in u.rows { if r.kind > 0 { ids.push(u.champs[r.champ.to_u64()].skins[r.skin.to_u64()].id) } }
+    for r in u.rows { if r.kind == 1 || r.kind == 2 { ids.push(u.champs[r.champ.to_u64()].skins[r.skin.to_u64()].id) } }
     if ids.len() == 0 { return }
     let at = ids.find_index({ x => x == u.skin }) ?? 0
     let to = if down { at + 1 } else if at > 0 { at - 1 } else { 0 }
@@ -229,6 +353,40 @@ fn check_all(mut u: Ui, mut s: Scene, from: u64, to: u64, deep: bool) -> str nee
     "loaded $skins clips $clips effects $effects failed $bad missing $missing forms $forms real $real imitated $imitated spells $spells staged $staged\n$out"
 }
 
+/// Opens every mod in the library, or the files named in `only`, and tries all their animations and effects.
+fn check_mods(mut u: Ui, mut s: Scene, only: str) -> str needs { Win } {
+    let out = ""
+    let good: u64 = 0
+    u.source = 1
+    u.read_own()
+    if only.len() > 0 { u.own.clear(); for f in only.split("|") { u.own.push(Own { name: f.clone(), lower: "", champ: "*", path: f.replace("\\", "/"), on: false }) } }
+    if u.own_note.len() > 0 { out.push("${u.own_note}\n") }
+    for i in 0..u.own.len() {
+        let name = u.own[i].name.clone()
+        let path = u.own[i].path.clone()
+        use_mod(mut u, mut s, path, name)
+        if u.note.len() > 0 { out.push("NO  $name: ${u.note}\n"); continue }
+        let bad: u64 = 0
+        for m in 0..s.motions.len() {
+            let f = s.motions[m].file
+            let d = s.fetch(f) catch { Bad { why } => { bad += 1; out.push("    animation ${s.motions[m].name}: $why\n"); continue } }
+            let c = load_anm(d) catch { Bad { why } => { bad += 1; out.push("    animation ${s.motions[m].name}: $why\n"); continue } }
+            if c.length <= 0.0 { bad += 1 }
+        }
+        for e in 0..s.effects.len() { s.solo_effect(e.to_i32()); for _n in 0..4u64 { s.advance(0.1) } }
+        let real: u64 = 0
+        for q in s.mats { if !(q.real is .None) { real += 1 } }
+        let (tris, parts): (u32, u64) = if s.model is .Some(m) { (m.tris, m.parts.len()) } else { (0, 0) }
+        let total = if s.over is .Some(o) { o.pieces.len() } else { 0 }
+        if bad == 0 && s.lost.len() == 0 && tris > 0 { good += 1 }
+        out.push("${if bad == 0 && s.lost.len() == 0 && tris > 0 { "ok " } else { "?? " }} $name -> ${u.skin}: $tris triangles, $parts parts, ${s.mats.len()} materials ($real real), ${s.motions.len()} animations ($bad bad), ${s.effects.len()} effects, mod files ${s.used.len()}/$total, lost ${s.lost.len()}\n")
+        for t in u.trouble { out.push("    says: $t\n") }
+        let n: u64 = 0
+        for l in s.lost { if n < 6 { out.push("    lost ${s.file_name(l.0)}: ${plain(l.1)}\n") }; n += 1 }
+    }
+    "$good of ${u.own.len()} open with nothing missing\n$out"
+}
+
 /// Average time of each stage of a frame, in microseconds, over 300 frames.
 fn stages(mut u: Ui, mut s: Scene, mut p: Paint) -> str needs { Win } {
     let v: Vec<f32> = []
@@ -271,7 +429,7 @@ pub fn main() -> u8 {
 fn run() -> u8 needs { Win, std.sys.Env, std.sys.Fs } {
     let shot = arg("--shot")
     let check = arg("--check")
-    let quiet = shot.len() > 0 || check.len() > 0 || arg("--bench").len() > 0 || arg("--list").len() > 0
+    let quiet = shot.len() > 0 || check.len() > 0 || arg("--bench").len() > 0 || arg("--list").len() > 0 || arg("--mods").len() > 0
     if Win.init(if quiet { 1 } else { 0 }) != 0 { return 1 }
     let p = Paint { v: [], glyphs: Vec.filled(3 * GLYPHS * 7, 0.0), k: Win.scale(), clip: Box4 { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
     let _ = Win.font(mut p.glyphs)
@@ -286,10 +444,16 @@ fn run() -> u8 needs { Win, std.sys.Env, std.sys.Fs } {
         std.sys.write_text(check, r) catch { _ => () }
         return 0
     }
+    u.local = arg("--magnolia")
+    if arg("--mods").len() > 0 { let r = check_mods(mut u, mut s, arg("--files")); std.sys.write_text(arg("--mods"), r) catch { _ => () }; return 0 }
     Win.packs(arg("--skins"))
     u.read_packs()
     let want = std.num.parse_u64(arg("--skin")) ?? 0
     if want > 0 { select(mut u, mut s, want.to_u32(), arg("--body")) }
+    let file = arg("--mod")
+    // A mod dropped on the program's own icon arrives as its first word.
+    if file.len() == 0 { let a = std.os.args(); if a.len() > 0 && !a[0].starts_with("--") { file = a[0].clone() } }
+    if file.len() > 0 { take_file(mut u, mut s, file) }
     let clip = std.text.ascii_lower_str(arg("--anim"))
     if clip == "rest" { s.play(-1) }
     if clip.len() > 0 { for i in 0..s.motions.len() { if s.motions[i].lower == clip { s.play(i.to_i32()); break } } }
@@ -336,6 +500,7 @@ fn run() -> u8 needs { Win, std.sys.Env, std.sys.Fs } {
             c.0.push(if s.solo >= 0 { -1.0e9 } else { -3.0 })
             Win.begin(c.0)
             if !(s.model is .None) { s.draw(c.1, c.0, mut v, mut draws) }
+            u.tell(s)
             u.draw(mut p, s, w, h)
             Win.ui(p.v)
             if quiet { let _ = Win.shot(shot); return 0 }

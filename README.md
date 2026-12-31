@@ -11,6 +11,7 @@ Download `Vitrine.exe` from the [latest release](https://github.com/qooshy/vitri
 The exe isn't code-signed, so Windows may warn about it. [SECURITY.md](SECURITY.md) shows how to check its hash. To build it yourself, see [docs/DETAILS.md](docs/DETAILS.md#build).
 
 - **Left:** champions and skins. Type a name or an id to search.
+- **Custom skins:** the second tab on the left lists the mods in Magnolia's library, by champion; a dot marks the ones switched on. You can also open or drop any `.fantome` or `.modpkg` file. Vitrine only looks at them: it never changes, installs or exports a mod.
 - **Right:** animations, effects, parts, forms (ults, buffs, upgrades) and extra models.
 - **Skin number:** if you have a copy of [LeagueSkins](https://github.com/Alban1911/LeagueSkins), click the number next to the name to show that skin's file in File Explorer. Vitrine looks for the folder in Documents, Downloads and on the desktop. To choose another one, click the "LeagueSkins" line under the name; it remembers your choice.
 - **Mouse:** drag to turn, right-drag to move, wheel to zoom. Space plays or pauses.

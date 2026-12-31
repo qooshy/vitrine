@@ -16,7 +16,7 @@
 #define F3 DXGI_FORMAT_R32G32B32_FLOAT
 #define F4 DXGI_FORMAT_R32G32B32A32_FLOAT
 typedef struct { int32_t kind, x, y, a; } VtEvent;
-enum { E_MOVE = 1, E_LDOWN, E_LUP, E_RDOWN, E_RUP, E_WHEEL, E_CHAR, E_KEY, E_SIZE, E_CLOSE, E_FOCUS, E_PAINT, E_MDOWN, E_MUP, E_LEAVE };
+enum { E_MOVE = 1, E_LDOWN, E_LUP, E_RDOWN, E_RUP, E_WHEEL, E_CHAR, E_KEY, E_SIZE, E_CLOSE, E_FOCUS, E_PAINT, E_MDOWN, E_MUP, E_LEAVE, E_DROP };
 
 static HWND hwnd;
 static VtEvent q[256]; static unsigned qh, qt;
@@ -61,6 +61,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   case WM_GETMINMAXINFO: ((MINMAXINFO*)l)->ptMinTrackSize = (POINT){ (LONG)(860 * scale), (LONG)(520 * scale) }; return 0;
   case WM_DPICHANGED: { RECT *r = (RECT*)l; scale = LOWORD(w) / 96.f; SetWindowPos(h, 0, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE); push(E_SIZE, 0, 0, 1); return 0; }
   case WM_DISPLAYCHANGE: case WM_EXITSIZEMOVE: refresh(); return 0;
+  case WM_DROPFILES: { extern void took(HDROP); took((HDROP)w); push(E_DROP, 0, 0, 0); return 0; }
   case WM_CLOSE: push(E_CLOSE, 0, 0, 0); return 0;
   }
   return DefWindowProcW(h, m, w, l);
@@ -107,7 +108,7 @@ int32_t vt_init(int32_t hidden) {
   };
   HICON icon = CreateIconFromResourceEx((BYTE*)ic, sizeof ic, TRUE, 0x00030000, 48, 48, 0);
   SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)icon); SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)icon);
-  BOOL dark = 1; DwmSetWindowAttribute(hwnd, 20, &dark, sizeof dark);
+  DragAcceptFiles(hwnd, TRUE); BOOL dark = 1; DwmSetWindowAttribute(hwnd, 20, &dark, sizeof dark);
   GetClientRect(hwnd, &r); W = r.right; H = r.bottom;
   D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
   UINT fl2 = D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
@@ -211,6 +212,22 @@ void vt_packs(const uint8_t *p, size_t n) {
 size_t vt_packs_name(uint8_t *b, size_t n) {
   if (!packs[0]) return 0; const wchar_t *c = packs + wcslen(packs); int cuts = 0; while (c > packs && !(c[-1] == '\\' && ++cuts == 3)) c--;
   int k = WideCharToMultiByte(CP_UTF8, 0, c, -1, (char*)b, (int)n, 0, 0); return k > 0 ? k - 1 : 0;
+}
+// The mod last dropped on the window or chosen in the dialog.
+static wchar_t taken[MAX_PATH * 4];
+void took(HDROP h) { taken[0] = 0; DragQueryFileW(h, 0, taken, MAX_PATH * 4); DragFinish(h); }
+size_t vt_dropped(uint8_t *b, size_t n) { int k = WideCharToMultiByte(CP_UTF8, 0, taken, -1, (char*)b, (int)n, 0, 0); return k > 0 ? k - 1 : 0; }
+int32_t vt_exists(const uint8_t *p, size_t n) { wchar_t w[1024]; int k = MultiByteToWideChar(CP_UTF8, 0, (const char*)p, (int)n, w, 1023); w[k] = 0; return is_there(w); }
+size_t vt_local(uint8_t *b, size_t n) { wchar_t d[MAX_PATH]; if (SHGetFolderPathW(0, CSIDL_LOCAL_APPDATA, 0, 0, d) != S_OK) return 0; int k = WideCharToMultiByte(CP_UTF8, 0, d, -1, (char*)b, (int)n, 0, 0); return k > 0 ? k - 1 : 0; }
+int32_t vt_ask_mod(uint32_t english) {
+  HRESULT co = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); IFileOpenDialog *d = 0; int32_t r = 0;
+  if (SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, 0, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void**)&d))) {
+    COMDLG_FILTERSPEC f[2] = { { english ? L"Custom skins" : L"Skins personnalis\u00e9s", L"*.fantome;*.modpkg;*.zip" }, { english ? L"All files" : L"Tous les fichiers", L"*.*" } }; IFileOpenDialog_SetFileTypes(d, 2, f);
+    IShellItem *it = 0; wchar_t *w = 0;
+    if (SUCCEEDED(IFileOpenDialog_Show(d, hwnd)) && SUCCEEDED(IFileOpenDialog_GetResult(d, &it))) { if (SUCCEEDED(IShellItem_GetDisplayName(it, SIGDN_FILESYSPATH, &w))) { r = wcslen(w) < MAX_PATH * 4; if (r) wcscpy_s(taken, MAX_PATH * 4, w); CoTaskMemFree(w); } IShellItem_Release(it); }
+    IFileOpenDialog_Release(d);
+  }
+  if (SUCCEEDED(co)) CoUninitialize(); return r;
 }
 // Asks for the folder with Windows' own picker and remembers it. 1 chosen, 0 cancelled, -1 no numbered folders in it.
 int32_t vt_packs_ask(uint32_t english) {

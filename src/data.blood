@@ -73,24 +73,7 @@ pub fn Wad.read(w: Wad, hash: u64) -> Vec<u8> needs { Win } fails { Bad } {
     Win.close()
     if got != packed.to_i64() { fail Bad { why: "Can't read ${w.path}" } }
     if kind == 0 { return src }
-    if kind != 3 && kind != 4 { fail Bad { why: "Unknown compression $kind" } }
-    let out = Vec.with_capacity_u8(size)
-    // Kind 4 is a chain of frames, sometimes with a stored prefix.
-    let p: u64 = 0
-    while p < packed && out.len() < size {
-        if u32_at(src, p) == ZSTD_MAGIC {
-            let n = std.compress.zstd.scan_frame(src[p..]) catch { _ => fail Bad { why: "Damaged data in ${w.path}" } }
-            let _ = std.compress.zstd.decompress_into(src[p..p + n.1], size, mut out) catch { _ => fail Bad { why: "Damaged data in ${w.path}" } }
-            p += n.1
-        } else {
-            let e = p + 1
-            while e < packed && u32_at(src, e) != ZSTD_MAGIC { e += 1 }
-            if e + 4 > packed { e = packed }
-            out.push_bytes(src[p..e])
-            p = e
-        }
-    }
-    out
+    unpack(src, size, kind, w.path)?
 }
 
 /// A value inside a property file: its type tag and where its bytes start. Tag 255 means absent.

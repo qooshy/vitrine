@@ -12,8 +12,15 @@ pub struct Rig { model: Model, clip: Clip }
 pub struct Scene {
     root: str
     wad: Option<Wad>
+    /// The mod laid over the game, which of its files were asked for, and files that were needed but not usable.
+    over: Option<Overlay>
+    used: Vec<u64>
+    lost: Vec<(u64, str)>
     more: Vec<Wad>
     more_tried: bool
+    /// The interface and map archives, opened only when a mod needs something found nowhere else.
+    wide: Vec<Wad>
+    wide_tried: bool
     props: Props
     model: Option<Model>
     size: f32
@@ -85,7 +92,7 @@ pub struct Scene {
 
 pub fn Scene.new(root: str) -> Scene {
     Scene {
-        root: root.clone(), wad: .None, more: [], more_tried: false, props: Props.new(), model: .None, size: 1.0, motions: [], effects: [], keys: Map.new(), standing: [], mats: [], shaders: Shaders.new(), floor: true, self_light: 0.0, tags: [], mat_src: [], blank: Map.new(), mood: Mood.new(), forms: [], auras: [], gears: [], born_hidden: [], gear_show: [], gear_hide: [], own_keys: Map.new(), own_standing: [], next_check: 0.0, clock: 0.0, uid: 0, points: Map.new(), rigs: [], rig_at: Map.new(), tex: Map.new(), solids: Map.new()
+        root: root.clone(), wad: .None, over: .None, used: [], lost: [], more: [], more_tried: false, wide: [], wide_tried: false, props: Props.new(), model: .None, size: 1.0, motions: [], effects: [], keys: Map.new(), standing: [], mats: [], shaders: Shaders.new(), floor: true, self_light: 0.0, tags: [], mat_src: [], blank: Map.new(), mood: Mood.new(), forms: [], auras: [], gears: [], born_hidden: [], gear_show: [], gear_hide: [], own_keys: Map.new(), own_standing: [], next_check: 0.0, clock: 0.0, uid: 0, points: Map.new(), rigs: [], rig_at: Map.new(), tex: Map.new(), solids: Map.new()
         clip: Clip.empty(), order: [], shine: (0, 0), shine_c: [], probed: false, motion: -1, body: "", casts: [], casts_read: false, kids: [], acts: [], tail: 0.0, rest: Clip.empty(), rest_at: -1, time: 0.0, playing: true, repeat: true, speed: 1.0, show_fx: true, systems: [], solo: -1, world: [], rows: [], rand: Rand { s: 0x9E37_79B9 }, names: [], extras: [], missing: 0, dirty: true
     }
 }
@@ -135,6 +142,7 @@ pub fn Scene.extras_of(mut s: Scene, alias: str) -> Vec<str> needs { Win } {
 }
 
 fn Scene.fetch(mut s: Scene, h: u64) -> Vec<u8> needs { Win } fails { Bad } {
+    if s.over is .Some(o) { if o.find(h) is .Some(p) { if !s.used.contains(h) { s.used.push(h) }; return o.read(p)? } }
     if s.wad is .Some(w) { if w.find(h) is .Some(_) { return w.read(h)? } }
     if !s.more_tried {
         s.more_tried = true
@@ -144,15 +152,71 @@ fn Scene.fetch(mut s: Scene, h: u64) -> Vec<u8> needs { Win } fails { Bad } {
         }
     }
     for w in s.more { if w.find(h) is .Some(_) { return w.read(h)? } }
+    if !(s.over is .None) {
+        // In a match these are loaded too, and mods lean on them.
+        s.widen()
+        for w in s.wide { if w.find(h) is .Some(_) { return w.read(h)? } }
+    }
     fail Bad { why: "Missing file ${hex(h, 16)}" }
 }
+/// Whether a file is there, in the mod or in the game, without reading it.
+fn Scene.has(mut s: Scene, h: u64) -> bool needs { Win } {
+    if s.over is .Some(o) { if o.find(h) is .Some(_) { return true } }
+    if s.wad is .Some(w) { if w.find(h) is .Some(_) { return true } }
+    for w in s.more { if w.find(h) is .Some(_) { return true } }
+    s.widen()
+    for w in s.wide { if w.find(h) is .Some(_) { return true } }
+    false
+}
+fn Scene.widen(mut s: Scene) needs { Win } {
+    if s.wide_tried { return }
+    s.wide_tried = true
+    for n in ["UI.wad.client", "Maps/Shipping/Map11.wad.client"] {
+        let w = Wad.open("${s.root}/Game/DATA/FINAL/$n") catch { _ => continue }
+        s.wide.push(move w)
+    }
+}
+/// Whether the mod replaces files this skin of the game is made of.
+pub fn Scene.touched(mut s: Scene, alias: str, skin: u32) -> bool needs { Win } {
+    let path = "${s.root}/Game/DATA/FINAL/Champions/$alias.wad.client"
+    if !(s.wad is .Some(w) && w.path == path) { s.wad = .Some(Wad.open(path) catch { Bad { .. } => return false }) }
+    let raw = s.fetch(path_hash("data/characters/$alias/skins/skin$skin.bin")) catch { Bad { .. } => return false }
+    let p = Props.new()
+    let _ = p.add(move raw)
+    let .Some(o) = p.first(key("SkinCharacterDataProperties")) else { return false }
+    let .Some(q) = s.over else { return false }
+    let d: [u8] = p.files[o.file.to_u64()]
+    let mesh = get_sub(d, o.at, "skinMeshProperties")
+    for n in ["simpleSkin", "skeleton", "texture"] { if q.find(file_ref(d, get(d, mesh, n))) is .Some(_) { return true } }
+    for x in items(d, get(d, mesh, "materialOverride")) { if q.find(file_ref(d, get(d, sub(d, x), "texture"))) is .Some(_) { return true } }
+    false
+}
+/// The path of a file, looked up among the texts of what is loaded; its number when no text names it.
+pub fn Scene.file_name(s: Scene, h: u64) -> str {
+    if s.over is .Some(o) { for p in o.paths { if path_hash(p) == h { return p.clone() } } }
+    for d in s.props.files {
+        for i in 2..d.len() {
+            let c = d[i] | 32
+            if (c != 'a' && c != 'd') || i + 8 > d.len() { continue }
+            if !(c == 'a' && d[i + 6] == '/' && d[i + 1] | 32 == 's') && !(c == 'd' && d[i + 4] == '/' && d[i + 1] | 32 == 'a') { continue }
+            let n = u16_at(d, i - 2).to_u64()
+            if n < 6 || n > 400 || i + n > d.len() { continue }
+            let t = std.text.from_utf8_lossy(d[i..i + n])
+            if path_hash(t) == h { return t }
+        }
+    }
+    "file ${hex(h, 16)}"
+}
+/// "Missing file 0123..." says nothing next to the file's name.
+pub fn plain(why: str) -> str { if why.starts_with("Missing file") { "missing from the mod and from the game" } else { why.clone() } }
 fn Scene.image(mut s: Scene, h: u64) -> u32 needs { Win } {
     if h == 0 { return 0 }
     if s.tex.lookup(h) is .Some(t) { return t }
     let t: u32 = 0
-    let d = s.fetch(h) catch { Bad { .. } => [] }
+    let why = "its picture format can't be read"
+    let d = s.fetch(h) catch { Bad { why: w } => { why = w; [] } }
     if d.len() > 0 { t = load_tex(d) }
-    if t == 0 { s.missing += 1 }
+    if t == 0 { s.missing += 1; s.lost.push((h, why)) }
     s.tex.insert(h, t)
     t
 }
@@ -160,9 +224,10 @@ fn Scene.solid(mut s: Scene, h: u64) -> (u32, u32, u32) needs { Win } {
     if h == 0 { return (0, 0, 0) }
     if s.solids.lookup(h) is .Some(t) { return t }
     let r: (u32, u32, u32) = (0, 0, 0)
-    let d = s.fetch(h) catch { Bad { .. } => [] }
-    let m = load_solid(d) catch { Bad { .. } => Solid { vb: 0, ib: 0, count: 0 } }
-    if m.vb == 0 { s.missing += 1 }
+    let why = ""
+    let d = s.fetch(h) catch { Bad { why: w } => { why = w; [] } }
+    let m = load_solid(d) catch { Bad { why: w } => { if why.len() == 0 { why = w }; Solid { vb: 0, ib: 0, count: 0 } } }
+    if m.vb == 0 { s.missing += 1; s.lost.push((h, why)) }
     r = (m.vb, m.ib, m.count)
     s.solids.insert(h, r)
     r
@@ -207,6 +272,8 @@ pub fn Scene.clear(mut s: Scene) needs { Win } {
     s.solo = -1
     s.time = 0.0
     s.missing = 0
+    s.used.clear()
+    s.lost.clear()
     s.dirty = true
 }
 
@@ -253,10 +320,14 @@ pub fn Scene.load(mut s: Scene, alias: str, body: str, skin: u32) needs { Win } 
     let d = s.props.files[o.file.to_u64()].clone()
     s.tags = [std.text.ascii_lower_str(text(d, get(d, o.at, "championSkinName"))), "${body}skin${if skin < 10 { "0" } else { "" }}$skin"]
     let mesh = get_sub(d, o.at, "skinMeshProperties")
-    let skn = s.fetch(file_ref(d, get(d, mesh, "simpleSkin")))?
-    let m = load_skn(skn)?
-    let skl = s.fetch(file_ref(d, get(d, mesh, "skeleton"))) catch { Bad { .. } => [] }
-    load_skl(skl, mut m) catch { Bad { .. } => () }
+    let shape = file_ref(d, get(d, mesh, "simpleSkin"))
+    let skn = s.fetch(shape) catch { Bad { why } => fail Bad { why: "The model can't be shown: ${s.file_name(shape)} \u{2013} ${plain(why)}" } }
+    let m = load_skn(skn) catch { Bad { why } => fail Bad { why: "The model can't be shown: ${s.file_name(shape)} \u{2013} ${plain(why)}" } }
+    let bones = file_ref(d, get(d, mesh, "skeleton"))
+    let trouble = ""
+    let skl = s.fetch(bones) catch { Bad { why } => { trouble = why; [] } }
+    load_skl(skl, mut m) catch { Bad { why } => if trouble.len() == 0 { trouble = why } }
+    if trouble.len() > 0 { s.lost.push((bones, trouble)) }
     s.size = get_num(d, mesh, "skinScale", 1.0)
     s.self_light = get_num(d, mesh, "selfIllumination", 0.0) * 0.3
     if s.size <= 0.0 { s.size = 1.0 }

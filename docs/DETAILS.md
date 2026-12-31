@@ -20,7 +20,7 @@ i5-9600K, RTX 4060, 2560x1440 at 240 Hz, patch 16.24, 31 December 2026:
 
 | | |
 |---|---|
-| Exe | one file, about 0.95 MB, no runtime to install |
+| Exe | one file, about 0.98 MB, no runtime to install |
 | Process start to first frame | 0.24 to 0.38 s |
 | Idle, paused or minimised | 0.00% CPU, nothing is drawn |
 | Playing | 2% to 6% of one core |
@@ -51,6 +51,18 @@ The game starts most of a spell's effects from its spell code, not from the anim
 - The timeline runs on until the last effect ends, with the skin back in its idle pose, and the camera moves ahead to keep it in view.
 
 Layers that coat the target's body are left out, since there is no target. The Effects button turns all of it off.
+
+## Custom skins
+
+A mod's files are laid over the game's: Vitrine asks the mod first, then the champion's archive, the shared ones, and last the interface and Summoner's Rift archives, which mods may lean on because a match loads them.
+
+- **`.fantome`**: loose files (`WAD/Annie.wad.client/...`, by path or by hash) and whole archives, stored or compressed. When both hold a file, the loose one counts.
+- **`.modpkg`**: format version 1, base layer only.
+- The skin shown is the lowest one the mod defines anew; if it defines several, they are listed under it. A mod that only swaps files is matched to the first skin made of those files.
+- **Not shown:** edits to game data (`game_data`), optional layers, Zip64 and password-protected zips. Vitrine says so, and names files that are missing or can't be read.
+- Mods that change no champion (maps, interface, sounds) open with a line saying what they change.
+
+`--mod FILE` opens one, `--mods REPORT` tries the whole library, `--magnolia FOLDER` looks for Magnolia's folder elsewhere.
 
 ## Shading
 
@@ -85,6 +97,7 @@ It looks for the toolchain in `%USERPROFILE%\.blood` (`toolchain\bin`, `llvm\bin
 |---|---|
 | `src/data.blood` | Archives and property files |
 | `src/model.blood` | Meshes, skeletons, textures, animations |
+| `src/mods.blood` | Custom skins: reading `.fantome` and `.modpkg`, Magnolia's list |
 | `src/real.blood` | Loading and running the game's shaders |
 | `src/material.blood` | Material inputs, and the fallback imitation |
 | `src/mood.blood` | Forms: conditions, auras, upgrades |

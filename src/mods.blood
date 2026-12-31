@@ -1,0 +1,377 @@
+namespace vitrine
+
+// Custom skins: a mod's files laid over the game's. A `.fantome` is a zip whose WAD folder holds
+// loose files (`WAD/Zed.wad.client/data/...`) or whole archives; a `.modpkg` is a table of chunks.
+// Only the tables are read up front. A file is unpacked when a skin asks for it, and nothing is written.
+
+/// One file of a mod: where its bytes lie, in the mod itself or in an archive unpacked from it.
+@derive(Copy)
+pub struct Piece { hash: u64, at: u64, packed: u64, size: u64, kind: u8, blob: i32 }
+
+/// How a piece is stored, next to the archive kinds 0, 1, 3 and 4.
+const DEFLATE: u8 = 8
+/// Added when `at` is a zip member's own header, which has to be stepped over.
+const MEMBER: u8 = 32
+
+pub struct Overlay {
+    path: str
+    name: str
+    author: str
+    pieces: Vec<Piece>
+    blobs: Vec<Vec<u8>>
+    /// The archives it changes, lowercase: `zed.wad.client`.
+    wads: Vec<str>
+    /// Paths of its files, when the mod names them.
+    paths: Vec<str>
+    /// What Vitrine can't show of it, in plain words.
+    skipped: Vec<str>
+}
+
+const BIGGEST: u64 = 0x4000_0000
+
+/// Reads part of a file through the shared, read-only handle.
+fn span(path: str, at: u64, n: u64) -> Vec<u8> needs { Win } fails { Bad } {
+    if n > BIGGEST { fail Bad { why: "it holds a file larger than 1 GB" } }
+    let size = Win.open(path)
+    if size < 0 { fail Bad { why: "the file can't be opened" } }
+    defer Win.close()
+    if at > size.to_u64() || n > size.to_u64() - at { fail Bad { why: "the file is cut short or damaged" } }
+    let b = Vec.zeroed_u8(n)
+    if Win.read(at, mut b) != n.to_i64() { fail Bad { why: "the file can't be read" } }
+    b
+}
+fn length_of(path: str) -> u64 needs { Win } fails { Bad } {
+    let size = Win.open(path)
+    if size < 0 { fail Bad { why: "the file is gone or can't be opened" } }
+    Win.close()
+    size.to_u64()
+}
+fn name_at(d: [u8], at: u64, n: u64) -> str { if at + n <= d.len() { std.text.from_utf8_lossy(d[at..at + n]).replace("\\", "/") } else { "" } }
+
+/// `WAD/Zed.wad` and `Zed.wad.client` both mean `zed.wad.client`; empty for any other name.
+fn wad_name(raw: str) -> str {
+    let parts = std.text.ascii_lower_str(raw.trim()).replace("\\", "/").split("/")
+    let n = parts[parts.len() - 1].clone()
+    if n.ends_with(".wad.client") { n } else if n.ends_with(".wad") { "$n.client" } else { "" }
+}
+/// The hash a file inside an archive's folder stands for: its name when that is 16 hex digits, else its path.
+fn inner_hash(inner: str) -> (u64, bool) {
+    let low = std.text.ascii_lower_str(inner)
+    if !low.contains("/") {
+        let first = low.split(".")[0].clone()
+        let b: [u8] = first
+        let hex_only = b.len() == 16
+        let v: u64 = 0
+        for c in b { if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { hex_only = false; break }; v = v << 4 | hex_digit(c).to_u64() }
+        if hex_only { return (v, false) }
+    }
+    (path_hash(low), true)
+}
+
+pub fn Overlay.find(o: Overlay, hash: u64) -> Option<Piece> {
+    let lo: u64 = 0
+    let hi = o.pieces.len()
+    while lo < hi { let mid = (lo + hi) / 2; if o.pieces[mid].hash < hash { lo = mid + 1 } else { hi = mid } }
+    if lo < o.pieces.len() && o.pieces[lo].hash == hash { .Some(o.pieces[lo]) } else { .None }
+}
+pub fn Overlay.read(o: Overlay, p: Piece) -> Vec<u8> needs { Win } fails { Bad } {
+    let at = p.at
+    let kind = p.kind
+    if kind >= MEMBER {
+        let h = span(o.path, at, 30)?
+        if u32_at(h, 0) != 0x0403_4b50 { fail Bad { why: "its zip data is damaged" } }
+        at += 30 + u16_at(h, 26).to_u64() + u16_at(h, 28).to_u64()
+        kind -= MEMBER
+    }
+    if p.blob >= 0 {
+        let b: [u8] = o.blobs[p.blob.to_u64()]
+        return unpack(b[at..at + p.packed], p.size, kind, "the mod")?
+    }
+    let raw = span(o.path, at, p.packed)?
+    if kind == 0 { if raw.len() != p.size { fail Bad { why: "one of its files has the wrong size" } }; return raw }
+    unpack(raw, p.size, kind, "the mod")?
+}
+
+/// Undoes any of the storage kinds; the result must have the size the table names.
+pub fn unpack(src: [u8], size: u64, kind: u8, what: str) -> Vec<u8> fails { Bad } {
+    if size > BIGGEST { fail Bad { why: "damaged data in $what" } }
+    if kind == 0 { return src.to_vec() }
+    if kind == DEFLATE || kind == 1 {
+        let out = if kind == 1 { std.compress.gzip.decompress(src, size + 1) catch { _ => fail Bad { why: "damaged data in $what" } } } else { std.compress.deflate.inflate_raw(src, size + 1) catch { _ => fail Bad { why: "damaged data in $what" } } }
+        if out.len() != size { fail Bad { why: "damaged data in $what" } }
+        return out
+    }
+    if kind == 2 { fail Bad { why: "a file in $what is only a pointer to another file" } }
+    if kind != 3 && kind != 4 { fail Bad { why: "unknown compression $kind in $what" } }
+    // Memory grows with what really comes out, not with what the table claims.
+    let out = Vec.with_capacity_u8(std.num.min(size, src.len() * 64 + 65536))
+    let packed = src.len()
+    // Kind 4 is a chain of frames, sometimes with a stored prefix.
+    let p: u64 = 0
+    while p < packed && out.len() < size {
+        if u32_at(src, p) == ZSTD_MAGIC {
+            let n = std.compress.zstd.scan_frame(src[p..]) catch { _ => fail Bad { why: "damaged data in $what" } }
+            let _ = std.compress.zstd.decompress_into(src[p..p + n.1], size, mut out) catch { _ => fail Bad { why: "damaged data in $what" } }
+            p += n.1
+        } else {
+            let e = p + 1
+            while e < packed && u32_at(src, e) != ZSTD_MAGIC { e += 1 }
+            if e + 4 > packed { e = packed }
+            out.push_bytes(src[p..e])
+            p = e
+        }
+    }
+    if out.len() != size { fail Bad { why: "damaged data in $what" } }
+    out
+}
+
+/// Adds the files of a whole archive kept inside a mod. `at` is where it starts, `head` its first bytes.
+fn Overlay.add_wad(mut o: Overlay, name: str, at: u64, size: u64, blob: i32) needs { Win } fails { Bad } {
+    let head = if blob >= 0 { let b: [u8] = o.blobs[blob.to_u64()]; b[0..std.num.min(size, 272)].to_vec() } else { span(o.path, at, std.num.min(size, 272))? }
+    if head.len() < 12 || u8_at(head, 0) != 'R' || u8_at(head, 1) != 'W' { fail Bad { why: "$name inside it isn't a game archive" } }
+    let major = u8_at(head, 2)
+    let (toc, step, count): (u64, u64, u64) = (272, 32, 0)
+    if major == 3 { count = u32_at(head, 268).to_u64() } else if major == 1 || major == 2 {
+        let f: u64 = if major == 1 { 4 } else { 96 }
+        toc = u16_at(head, f).to_u64()
+        step = u16_at(head, f + 2).to_u64()
+        count = u32_at(head, f + 4).to_u64()
+    } else { fail Bad { why: "$name inside it has unknown version $major" } }
+    if step < 21 || count > size / step || toc + count * step > size { fail Bad { why: "$name inside it is cut short or damaged" } }
+    let t = if blob >= 0 { let b: [u8] = o.blobs[blob.to_u64()]; b[toc..toc + count * step].to_vec() } else { span(o.path, at + toc, count * step)? }
+    for i in 0..count {
+        let e = i * step
+        let from = u32_at(t, e + 8).to_u64()
+        let packed = u32_at(t, e + 12).to_u64()
+        if from + packed > size { fail Bad { why: "$name inside it is cut short or damaged" } }
+        o.pieces.push(Piece { hash: u64_at(t, e), at: at + from, packed, size: u32_at(t, e + 16).to_u64(), kind: u8_at(t, e + 20) & 15, blob })
+    }
+}
+
+/// Opens a mod of either format, whatever its file is called.
+pub fn open_mod(path: str) -> Overlay needs { Win } fails { Bad } {
+    let size = length_of(path)?
+    let parts = path.replace("\\", "/").split("/")
+    let file = parts[parts.len() - 1].clone()
+    let dot = file.len()
+    let bytes: [u8] = file
+    for i in 0..bytes.len() { if bytes[i] == '.' && i > 0 { dot = i } }
+    let o = Overlay { path: path.clone(), name: file[0..dot].clone(), author: "", pieces: [], blobs: [], wads: [], paths: [], skipped: [] }
+    let head = span(path, 0, std.num.min(size, 8))?
+    if head.len() >= 8 && name_at(head, 0, 8) == "_modpkg_" { o.read_modpkg(size)? } else if u16_at(head, 0) == 0x4b50 { o.read_fantome(size)? } else { fail Bad { why: "it is neither a .fantome nor a .modpkg" } }
+    // The first of two files with one name wins: loose files come before those in an archive.
+    o.pieces.sort_by { a, b => a.hash.cmp(b.hash) }
+    if o.pieces.len() == 0 { fail Bad { why: "there are no game files in it" } }
+    o
+}
+
+fn Overlay.note_wad(mut o: Overlay, name: str) { if !o.wads.contains(name) { o.wads.push(name.clone()) } }
+
+fn Overlay.read_fantome(mut o: Overlay, size: u64) needs { Win } fails { Bad } {
+    // The list of contents sits at the end, before a comment of unknown length.
+    let tail = std.num.min(size, 65_557)
+    let t = span(o.path, size - tail, tail)?
+    if t.len() < 22 { fail Bad { why: "the file is cut short or damaged" } }
+    let e = t.len() - 22
+    while u32_at(t, e) != 0x0605_4b50 { if e == 0 { fail Bad { why: "the file is cut short or damaged (its zip list is missing)" } }; e -= 1 }
+    let count = u16_at(t, e + 10).to_u64()
+    let len = u32_at(t, e + 12).to_u64()
+    let from = u32_at(t, e + 16).to_u64()
+    if count == 0xffff || from == 0xffff_ffff { fail Bad { why: "it is a zip of the large kind (Zip64), which Vitrine can't read" } }
+    let d = span(o.path, from, len)?
+    let at: u64 = 0
+    let packed_wads: Vec<(str, Piece)> = []
+    let odd: u64 = 0
+    for _i in 0..count {
+        if u32_at(d, at) != 0x0201_4b50 { fail Bad { why: "its zip list is damaged" } }
+        let nl = u16_at(d, at + 28).to_u64()
+        let name = name_at(d, at + 46, nl)
+        let method = u16_at(d, at + 10)
+        let p = Piece { hash: 0, at: u32_at(d, at + 42).to_u64(), packed: u32_at(d, at + 20).to_u64(), size: u32_at(d, at + 24).to_u64(), kind: MEMBER + (if method == 8 { DEFLATE } else { 0 }), blob: -1 }
+        let locked = u16_at(d, at + 8) & 1 != 0
+        at += 46 + nl + u16_at(d, at + 30).to_u64() + u16_at(d, at + 32).to_u64()
+        if name.ends_with("/") || name.len() == 0 { continue }
+        let low = std.text.ascii_lower_str(name)
+        // Only the name is at stake there, never the mod.
+        if low == "meta/info.json" { if !locked { let raw = o.read(p) catch { Bad { .. } => [] }; o.read_info(raw) catch { std.json.Bad { .. } => () } }; continue }
+        if locked { fail Bad { why: "it is protected by a password" } }
+        if method != 0 && method != 8 { fail Bad { why: "$name is packed in a way (method $method) that Vitrine can't read" } }
+        if low.starts_with("meta/game_data/base/game_data.") { if p.size > 3 { o.note_edits() }; continue }
+        if low.starts_with("meta/") { continue }
+        if !low.starts_with("wad/") { odd += 1; continue }
+        let rest = name[4..].clone()
+        let cut = rest.split("/")
+        let wad = wad_name(cut[0])
+        if wad.len() == 0 { odd += 1; continue }
+        o.note_wad(wad)
+        if cut.len() == 1 { packed_wads.push((wad, p)); continue }
+        let inner = rest[cut[0].len() + 1..].clone()
+        let h = inner_hash(inner)
+        if h.1 { o.paths.push(std.text.ascii_lower_str(inner)) }
+        o.pieces.push(Piece { hash: h.0, ..p })
+    }
+    for w in packed_wads {
+        if w.1.kind == MEMBER {
+            // Stored as it is: its files can be read in place.
+            let h = span(o.path, w.1.at, 30)?
+            let start = w.1.at + 30 + u16_at(h, 26).to_u64() + u16_at(h, 28).to_u64()
+            if start + w.1.size > size { fail Bad { why: "${w.0} inside it is cut short or damaged" } }
+            o.add_wad(w.0, start, w.1.size, -1)?
+        } else {
+            let b = o.read(w.1) catch { Bad { .. } => fail Bad { why: "${w.0} inside it is damaged" } }
+            let n = b.len()
+            o.blobs.push(move b)
+            let i = o.blobs.len().to_i32() - 1
+            o.add_wad(w.0, 0, n, i)?
+        }
+    }
+    if odd > 0 { o.skipped.push("$odd ${if odd == 1 { "file" } else { "files" }} outside its WAD folder") }
+}
+fn Overlay.note_edits(mut o: Overlay) { o.skipped.push("its edits to game data (game_data)") }
+
+fn Overlay.read_info(mut o: Overlay, d: [u8]) fails { std.json.Bad } {
+    let from: u64 = if d.len() > 3 && d[0] == 0xEF && d[1] == 0xBB { 3 } else { 0 }
+    let c = std.json.Cursor.new(d[from..])
+    let n = (c.opt_str("Name")? ?? "").trim()
+    if n.len() > 0 { o.name = n }
+    o.author = (c.opt_str("Author")? ?? "").trim()
+    if c.opt_field("Layers")? is .Some(l) {
+        let list = l
+        if list.kind()? is .Object { while list.next_field()? is .Some(f) { if f.value.opt_field("GameData")? is .Some(g) { if !(g.kind()? is .Null) { o.note_edits(); return } } } }
+    }
+}
+
+/// A zero-terminated name in a table.
+fn next_name(d: [u8], mut at: u64) -> str {
+    let from = at
+    while at < d.len() && d[at] != 0 { at += 1 }
+    let s = std.text.from_utf8_lossy(d[from..at])
+    at += 1
+    s
+}
+fn Overlay.read_modpkg(mut o: Overlay, size: u64) needs { Win } fails { Bad } {
+    let cut = "the file is cut short or damaged"
+    let h = span(o.path, 0, std.num.min(size, 20))?
+    if h.len() < 20 { fail Bad { why: cut } }
+    if u32_at(h, 8) != 1 { fail Bad { why: "it is a .modpkg of version ${u32_at(h, 8)}, and Vitrine knows version 1" } }
+    let count = u32_at(h, 16).to_u64()
+    let start = 20 + u32_at(h, 12).to_u64()
+    if start > size || count * 61 > size { fail Bad { why: cut } }
+    // The tables come first, so growing pieces of the file are tried until they fit.
+    let take = std.num.min(size - start, count * 61 + 65536)
+    while true {
+        let d = span(o.path, start, take)?
+        let at: u64 = 4
+        let layers: Vec<str> = []
+        let ok = true
+        for _i in 0..u32_at(d, 0).to_u64() { if at + 4 > d.len() { ok = false; break }; let n = u32_at(d, at).to_u64(); if at + 8 + n > d.len() { ok = false; break }; layers.push(std.text.ascii_lower_str(name_at(d, at + 4, n))); at += 8 + n }
+        let paths: Vec<str> = []
+        let wads: Vec<str> = []
+        if ok { let n = u32_at(d, at).to_u64(); at += 4; for _i in 0..n { if at >= d.len() { ok = false; break }; paths.push(next_name(d, mut at)) } }
+        if ok { let n = u32_at(d, at).to_u64(); at += 4; for _i in 0..n { if at >= d.len() { ok = false; break }; wads.push(next_name(d, mut at)) } }
+        let pad = (start + at) % 8
+        if pad != 0 { at += 8 - pad }
+        if !ok || at + count * 61 > d.len() {
+            if take == size - start { fail Bad { why: cut } }
+            take = std.num.min(size - start, take * 4)
+            continue
+        }
+        let base: i64 = -1
+        for i in 0..layers.len() { if layers[i] == "base" { base = i.to_i64() } }
+        if base < 0 { fail Bad { why: "it has no base layer" } }
+        let more: u64 = 0
+        let odd: u64 = 0
+        for i in 0..count {
+            let r = at + i * 61
+            let from = u64_at(d, r + 8)
+            let packed = u64_at(d, r + 17)
+            let kind = u8_at(d, r + 16)
+            let (pi, li, wi) = (u32_at(d, r + 49).to_u64(), u32_at(d, r + 53), u32_at(d, r + 57))
+            if kind > 1 || pi >= paths.len() || from > size || packed > size - from { fail Bad { why: cut } }
+            let p = Piece { hash: u64_at(d, r), at: from, packed, size: u64_at(d, r + 25), kind: if kind == 1 { 3 } else { 0 }, blob: -1 }
+            let path = paths[pi].replace("\\", "/")
+            let low = std.text.ascii_lower_str(path)
+            if li == 0xffff_ffff { if low == "_meta_/info.msgpack" || low == "_meta_/metadata.msgpack" { let raw = o.read(p)?; o.read_pack_info(raw) }; continue }
+            if li.to_i64() != base { more += 1; continue }
+            if wi == 0xffff_ffff {
+                if low.ends_with("game_data.yaml") || low.ends_with("game_data.yml") { o.note_edits(); continue }
+                let bits = path.split("/")
+                let wad = wad_name(bits[0])
+                if bits.len() < 2 || wad.len() == 0 { odd += 1; continue }
+                let inner = path[bits[0].len() + 1..].clone()
+                let h2 = inner_hash(inner)
+                if h2.1 { o.paths.push(std.text.ascii_lower_str(inner)) }
+                o.note_wad(wad)
+                o.pieces.push(Piece { hash: h2.0, ..p })
+                continue
+            }
+            if wi.to_u64() >= wads.len() { fail Bad { why: cut } }
+            let wad = wad_name(wads[wi.to_u64()])
+            if wad.len() == 0 { odd += 1; continue }
+            o.note_wad(wad)
+            if low.len() > 0 && !low.starts_with("0x") { o.paths.push(low) }
+            o.pieces.push(p)
+        }
+        if more > 0 { o.skipped.push("$more ${if more == 1 { "file" } else { "files" }} of its optional layers") }
+        if odd > 0 { o.skipped.push("$odd ${if odd == 1 { "file" } else { "files" }} for no game archive") }
+        return
+    }
+}
+/// The mod's name from its MessagePack notes: the text right after the key.
+fn Overlay.read_pack_info(mut o: Overlay, d: [u8]) {
+    for want in ["name", "display_name"] {
+        let k: [u8] = want
+        for i in 1..d.len() {
+            if i + k.len() + 1 >= d.len() || d[i - 1] != 0xA0 + k.len().to_u8() || !d[i..i + k.len()].eq(k) { continue }
+            let at = i + k.len()
+            let tag = d[at]
+            let (from, n): (u64, u64) = if tag >= 0xA0 && tag < 0xC0 { (at + 1, (tag & 31).to_u64()) } else if tag == 0xD9 { (at + 2, d[at + 1].to_u64()) } else { (0, 0) }
+            if n > 0 && from + n <= d.len() { o.name = std.text.from_utf8_lossy(d[from..from + n]) }
+            break
+        }
+    }
+    let g: [u8] = "game_data"
+    for i in 1..d.len() { if i + g.len() + 9 < d.len() && d[i - 1] == 0xA9 && d[i..i + g.len()].eq(g) && d[i + g.len()] != 0xC0 { let q = i + g.len() + 1; let m: [u8] = "modules"; if !(d[q] == 0xA7 && d[q + 1..q + 8].eq(m) && u8_at(d, q + 8) == 0x90) { o.note_edits() }; break } }
+}
+
+/// The skin numbers of a champion that the mod defines anew.
+pub fn Overlay.skins(o: Overlay, alias: str) -> Vec<u32> {
+    let low = std.text.ascii_lower_str(alias)
+    let out: Vec<u32> = []
+    for n in 0..1000u32 { if o.find(path_hash("data/characters/$low/skins/skin$n.bin")) is .Some(_) { out.push(n) } }
+    out
+}
+
+/// A mod in the list of custom skins.
+pub struct Own { name: str, lower: str, champ: str, path: str, on: bool }
+
+/// Magnolia's library, or why there is nothing to list. Vitrine only ever reads it.
+pub fn read_magnolia(folder: str, english: bool) -> (Vec<Own>, str) needs { Win } {
+    let out: Vec<Own> = []
+    let none = if english { "No mods in Magnolia's library. Open or drop a .fantome or .modpkg file." } else { "Aucun mod dans Magnolia. Ouvre ou d\u{e9}pose un fichier .fantome ou .modpkg." }
+    let file = "$folder/Magnolia/library.json"
+    let size = Win.open(file)
+    if size < 0 {
+        // The error tells an absent program from one that was never used.
+        let there = Win.exists("$folder/Magnolia") != 0
+        return (out, if there { none } else if english { "Magnolia isn't installed. Open or drop a .fantome or .modpkg file." } else { "Magnolia n'est pas install\u{e9}. Ouvre ou d\u{e9}pose un fichier .fantome ou .modpkg." })
+    }
+    Win.close()
+    let bad = if english { "Magnolia's library can't be read." } else { "La biblioth\u{e8}que de Magnolia est illisible." }
+    let d = span(file, 0, size.to_u64()) catch { Bad { .. } => return (out, bad) }
+    let done = true
+    parse_library(d, mut out) catch { std.json.Bad { .. } => done = false }
+    out.sort_by { a, b => a.lower.cmp(b.lower) }
+    let why = if !done { bad } else if out.len() == 0 { none } else { "" }
+    (move out, why)
+}
+fn parse_library(d: [u8], mut out: Vec<Own>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(d)
+    while c.next_elem()? is .Some(e) {
+        let path = (e.opt_str("mod_path")? ?? "").replace("\\", "/")
+        if path.starts_with("//?/") { path = path[4..].clone() }
+        let name = e.opt_str("name")? ?? ""
+        if path.len() == 0 { continue }
+        out.push(Own { lower: fold(name), name: move name, champ: std.text.ascii_lower_str(e.opt_str("champion")? ?? ""), path: move path, on: e.opt_bool("enabled")? ?? false })
+    }
+}

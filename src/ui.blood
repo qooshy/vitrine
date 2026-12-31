@@ -88,11 +88,12 @@ fn Paint.glyph_at(mut p: Paint, g: u64, x: f32, y: f32, c: u32) {
 
 /// What a click on a spot does.
 @derive(Copy, Eq)
-pub enum Act { Nothing, Champ { i: u32 }, Skin { id: u32 }, Tab { i: u32 }, Item { i: u32 }, Play, Scrub, Speed, Repeat, Effects, Backdrop, Language, Reset, Clear, Pack, Where }
+pub enum Act { Nothing, Champ { i: u32 }, Skin { id: u32 }, Tab { i: u32 }, Item { i: u32 }, Play, Scrub, Speed, Repeat, Effects, Backdrop, Language, Reset, Clear, Pack, Where, Source { i: u32 }, Mod { i: u32 }, ModSkin { n: u32 }, Browse }
 @derive(Copy)
 pub struct Spot { area: Box4, act: Act }
 
 @derive(Copy)
+/// 0 champion, 1 skin, 2 chroma; among custom skins 3 heading, 4 mod, 5 one of the skins the open mod replaces, 6 the open button.
 pub struct Row { kind: u32, champ: u32, skin: u32 }
 
 @derive(Copy, Eq)
@@ -123,6 +124,20 @@ pub struct Ui {
     fit: V3
     fit_dist: f32
     note: str
+    /// 0 lists the game's skins, 1 custom ones.
+    source: u32
+    /// The mods in Magnolia's library and those opened from files, and why there are none.
+    own: Vec<Own>
+    own_note: str
+    /// The folder Magnolia's own folder sits in, when it isn't the usual one.
+    local: str
+    /// The mod on screen: its file, name and the skins it replaces.
+    mod_path: str
+    mod_name: str
+    mod_skins: Vec<u32>
+    /// What is missing or unreadable, in words, and how much of `Scene.lost` it covers.
+    trouble: Vec<str>
+    told: u64
     /// Whether a LeagueSkins folder on this PC has this skin, so that its number is a link.
     pack: bool
     /// The end of that folder's path, empty when there is none.
@@ -134,7 +149,7 @@ pub struct Ui {
 pub const BACKDROPS: [u32; 5] = [0xff18_1213, 0xff00_ff00, 0xffff_0000, 0xffff_ffff, 0xff80_8080]
 
 pub fn Ui.new() -> Ui {
-    Ui { champs: [], english: true, query: "", rows: [], open: -1, skin: 0, body: "", bodies: [], tab: 0, left: 0.0, right: 0.0, mx: -1.0, my: -1.0, grab: .None, spots: [], yaw: 0.35, pitch: 0.16, dist: 500.0, lean: 0.0, look: ZERO, fit: ZERO, fit_dist: 500.0, note: "", pack: false, packs: "", backdrop: 0 }
+    Ui { champs: [], english: true, query: "", rows: [], open: -1, skin: 0, body: "", bodies: [], tab: 0, left: 0.0, right: 0.0, mx: -1.0, my: -1.0, grab: .None, spots: [], yaw: 0.35, pitch: 0.16, dist: 500.0, lean: 0.0, look: ZERO, fit: ZERO, fit_dist: 500.0, note: "", source: 0, own: [], own_note: "", local: "", mod_path: "", mod_name: "", mod_skins: [], trouble: [], told: 0, pack: false, packs: "", backdrop: 0 }
 }
 
 fn all_digits(s: str) -> bool {
@@ -151,6 +166,7 @@ fn has_words(s: str, more: str, words: Vec<str>) -> bool {
 pub fn Ui.filter(mut u: Ui) {
     u.rows.clear()
     let q = fold(u.query.trim())
+    if u.source == 1 { u.filter_own(q); return }
     let digits = all_digits(q)
     let words = q.split(" ")
     let current: u32 = 0
@@ -180,6 +196,46 @@ pub fn Ui.filter(mut u: Ui) {
     }
 }
 
+const OPENED: u32 = 0xffff_fffe
+const OTHERS: u32 = 0xffff_ffff
+/// Custom skins: files opened by hand first, then the library by champion.
+fn Ui.filter_own(mut u: Ui, q: str) {
+    u.rows.push(Row { kind: 6, champ: 0, skin: 0 })
+    let words = q.split(" ")
+    let heads: Vec<u32> = [OPENED]
+    for i in 0..u.champs.len() { heads.push(i.to_u32()) }
+    heads.push(OTHERS)
+    for h in heads {
+        let head = false
+        for i in 0..u.own.len() {
+            let o = u.own[i]
+            let mine = if h == OPENED { o.champ == "*" } else if h == OTHERS { o.champ != "*" && u.champ_of(o.champ) < 0 } else { std.text.ascii_lower_str(u.champs[h.to_u64()].alias) == o.champ }
+            if !mine || !has_words(o.lower, if h < OPENED { u.champs[h.to_u64()].lower.clone() } else { "" }, words) { continue }
+            if !head { u.rows.push(Row { kind: 3, champ: h, skin: 0 }); head = true }
+            u.rows.push(Row { kind: 4, champ: h, skin: i.to_u32() })
+            if o.path == u.mod_path && u.mod_skins.len() > 1 { for n in u.mod_skins { u.rows.push(Row { kind: 5, champ: h, skin: n }) } }
+        }
+    }
+}
+/// A champion's place in the list from its key, or -1.
+pub fn Ui.champ_of(u: Ui, low: str) -> i32 {
+    for i in 0..u.champs.len() { if std.text.ascii_lower_str(u.champs[i].alias) == low { return i.to_i32() } }
+    -1
+}
+
+/// Draws a sentence over as many lines as it needs and returns the height used.
+fn wrapped(mut p: Paint, font: u64, x: f32, y: f32, w: f32, s: str, color: u32, step: f32) -> f32 {
+    let line = ""
+    let at = y
+    for word in s.split(" ") {
+        let more = if line.len() == 0 { word.clone() } else { "$line $word" }
+        if line.len() > 0 && p.measure(font, more) > w { let _ = p.text(font, x, at, w, line, color); at += step; line = word.clone() } else { line = more }
+    }
+    let _ = p.text(font, x, at, w, line, color)
+    at + step - y
+}
+
+const LIST_TOP: f32 = 92.0
 const LEFT_W: f32 = 290.0
 const RIGHT_W: f32 = 264.0
 const BAR_H: f32 = 64.0
@@ -227,7 +283,15 @@ pub fn Ui.draw(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
     p.fill(lang, 8.0 * k, if hot { PICK } else { FIELD })
     let label = if u.english { "EN" } else { "FR" }
     let _ = p.text(0, lang.x + (lang.w - p.measure(0, label)) * 0.5, lang.y + 21.0 * k, 40.0 * k, label, DIM)
-    let list = Box4 { x: 0.0, y: 56.0 * k, w: lw, h: h - 56.0 * k }
+    let names = if u.english { ["League skins", "Custom skins"] } else { ["Skins du jeu", "Skins perso"] }
+    for i in 0..2u64 {
+        let b = Box4 { x: 12.0 * k + i.to_f32() * 134.0 * k, y: 54.0 * k, w: 132.0 * k, h: 30.0 * k }
+        let over = u.spot(b, .Source(i.to_u32()))
+        let on = u.source == i.to_u32()
+        let _ = p.text(0, b.x + (b.w - p.measure(0, names[i])) * 0.5, b.y + 18.0 * k, b.w, names[i], if on { INK } else if over { DIM } else { FAINT })
+        if on { p.fill(Box4 { x: b.x + 8.0 * k, y: b.y + 26.0 * k, w: b.w - 16.0 * k, h: 2.0 * k }, k, GOLD) }
+    }
+    let list = Box4 { x: 0.0, y: LIST_TOP * k, w: lw, h: h - LIST_TOP * k }
     let rh = ROW_H * k
     let total = u.rows.len().to_f32() * rh + 8.0 * k
     u.left = std.f32.clamp(u.left, 0.0, (total - list.h).max(0.0))
@@ -240,9 +304,30 @@ pub fn Ui.draw(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
         let b = Box4 { x: 6.0 * k, y, w: lw - 18.0 * k, h: rh - 1.0 }
         let base = y + 19.0 * k
         let ci = r.champ.to_u64()
-        if r.kind == 0 {
+        // A row half under the tabs answers only where it shows.
+        let seen = Box4 { y: b.y.max(list.y), h: (b.y + b.h - b.y.max(list.y)).max(0.0), ..b }
+        if r.kind == 6 {
+            let over = u.spot(seen, .Browse)
+            p.fill(b, 6.0 * k, if over { PICK } else { FIELD })
+            let _ = p.text(1, 16.0 * k, base, b.w - 20.0 * k, if u.english { "+ Open a .fantome or .modpkg" } else { "+ Ouvrir un .fantome ou .modpkg" }, if over { INK } else { DIM })
+        } else if r.kind == 3 {
+            let name = if r.champ == OPENED { if u.english { "Opened files" } else { "Fichiers ouverts" } } else if r.champ == OTHERS { if u.english { "Other" } else { "Autres" } } else { u.champs[ci].name.clone() }
+            let _ = p.text(1, 16.0 * k, base, b.w - 20.0 * k, name, INK)
+        } else if r.kind == 4 {
+            let i = r.skin.to_u64()
+            let on = u.own[i].path == u.mod_path
+            let over = u.spot(seen, .Mod(r.skin))
+            if on { p.fill(b, 6.0 * k, PICK) } else if over { p.fill(b, 6.0 * k, HOVER) }
+            let _ = p.text(1, 28.0 * k, base, b.x + b.w - 50.0 * k, u.own[i].name, if on { INK } else { DIM })
+            // A dot marks the mods switched on in Magnolia.
+            if u.own[i].on { p.fill(Box4 { x: b.x + b.w - 13.0 * k, y: y + 11.0 * k, w: 6.0 * k, h: 6.0 * k }, 3.0 * k, GOLD) }
+        } else if r.kind == 5 {
+            let on = u.skin % 1000 == r.skin
+            let over = u.spot(seen, .ModSkin(r.skin))
+            let _ = p.text(0, 42.0 * k, base, b.w - 50.0 * k, if u.english { "replaces skin ${r.skin}" } else { "remplace le skin ${r.skin}" }, if on { GOLD } else if over { INK } else { FAINT })
+        } else if r.kind == 0 {
             let on = u.open == r.champ.to_i32()
-            let over = u.spot(b, .Champ(r.champ))
+            let over = u.spot(seen, .Champ(r.champ))
             if over { p.fill(b, 6.0 * k, HOVER) }
             let _ = p.text(0, 16.0 * k, base, 40.0 * k, "${u.champs[ci].id}", if on { GOLD } else { FAINT })
             let _ = p.text(1, 58.0 * k, base, b.w - 60.0 * k, u.champs[ci].name, if on { GOLD } else { INK })
@@ -250,7 +335,7 @@ pub fn Ui.draw(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
             let si = r.skin.to_u64()
             let id = u.champs[ci].skins[si].id
             let on = id == u.skin
-            let over = u.spot(b, .Skin(id))
+            let over = u.spot(seen, .Skin(id))
             if on { p.fill(b, 6.0 * k, PICK) } else if over { p.fill(b, 6.0 * k, HOVER) }
             let x = if r.kind == 2 { 38.0 * k } else { 24.0 * k }
             let _ = p.text(0, x, base, 60.0 * k, "$id", if on { GOLD } else { FAINT })
@@ -260,9 +345,10 @@ pub fn Ui.draw(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
         }
     }
     if u.rows.len() == 0 && u.champs.len() > 0 { let _ = p.text(1, 24.0 * k, list.y + 24.0 * k, lw - 40.0 * k, if u.english { "No match" } else { "Aucun r\u{e9}sultat" }, FAINT) }
+    if u.source == 1 && u.rows.len() == 1 { let _ = wrapped(mut p, 1, 16.0 * k, list.y + 56.0 * k, lw - 36.0 * k, if u.own_note.len() > 0 { u.own_note.clone() } else if u.english { "No match" } else { "Aucun r\u{e9}sultat" }, FAINT, 20.0 * k) }
     scrollbar(mut p, list, u.left, total)
     p.clip = all
-    if u.note.len() > 0 { let _ = p.text(1, lw + 24.0 * k, h * 0.5, w - (LEFT_W + RIGHT_W + 48.0) * k, u.note, INK) }
+    if u.note.len() > 0 { let room = w - (LEFT_W + 64.0) * k; let _ = wrapped(mut p, 1, lw + 32.0 * k, h * 0.42, room.min(640.0 * k), u.note, INK, 24.0 * k) }
     if s.model is .None {
         if u.note.len() == 0 {
             let help = if u.english { ["Pick a champion, then a skin", "Drag to turn, right-drag to move, wheel to zoom", "Space plays and pauses, up and down change skin"] } else { ["Choisis un champion, puis un skin", "Glisser pour tourner, clic droit pour d\u{e9}placer, molette pour zoomer", "Espace : lecture et pause, haut et bas : skin suivant"] }
@@ -348,6 +434,9 @@ fn Ui.draw_bar(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
     // Name and id of what is on screen.
     let title = ""
     for c in u.champs { if c.id != u.skin / 1000 { continue }; for q in c.skins { if q.id == u.skin { title = q.name.clone() } } }
+    let under = title.clone()
+    let custom = !(s.over is .None)
+    if custom { title = u.mod_name.clone() }
     // Light text is lost on bright backgrounds, so the title gets a strip there.
     if u.backdrop != 0 { p.fill(Box4 { x: left + 8.0 * k, y: 8.0 * k, w: (p.measure(2, title) + p.measure(1, "${u.skin}") + 40.0 * k).max(330.0 * k), h: 76.0 * k }, 14.0 * k, if u.backdrop == 0 { 0xb018_1214 } else { 0xf018_1214 }) }
     let tw = p.text(2, left + 20.0 * k, 34.0 * k, w - (LEFT_W + RIGHT_W + 200.0) * k, title, INK)
@@ -357,15 +446,22 @@ fn Ui.draw_bar(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
     let _ = p.text(1, nx, 34.0 * k, 90.0 * k, "${u.skin}", if over { INK } else { GOLD })
     if u.pack { p.fill(Box4 { x: nx, y: 38.0 * k, w: nw, h: k.max(1.0) }, 0.0, if over { INK } else { GOLD }) }
     if s.model is .Some(m) {
-        let info = "${m.tris} triangles \u{b7} ${m.joints.len()} ${if u.english { "bones" } else { "os" }}${if s.missing > 0 { " \u{b7} ${s.missing} ${if u.english { "missing files" } else { "fichiers manquants" }}" } else { "" }}"
+        let info = "${m.tris} triangles \u{b7} ${m.joints.len()} ${if u.english { "bones" } else { "os" }}${if s.missing > 0 { " \u{b7} ${s.missing} ${if u.english { if s.missing == 1 { "missing file" } else { "missing files" } } else { "fichiers manquants" }}" } else { "" }}"
         let _ = p.text(0, left + 20.0 * k, 54.0 * k, 400.0 * k, info, FAINT)
+    }
+    if s.over is .Some(o) {
+        let line = if u.english { "Custom skin in place of $under \u{b7} ${s.used.len()} of ${o.pieces.len()} ${if o.pieces.len() == 1 { "file" } else { "files" }} in the mod used here" } else { "Skin perso \u{e0} la place de $under \u{b7} ${s.used.len()} fichier(s) du mod sur ${o.pieces.len()} utilis\u{e9}(s) ici" }
+        let room = (w - (LEFT_W + RIGHT_W + 40.0) * k).max(80.0 * k)
+        let _ = p.text(0, left + 20.0 * k, 74.0 * k, room, line, FAINT)
+        let y = 96.0 * k
+        for t in u.trouble { y += wrapped(mut p, 0, left + 20.0 * k, y, room, t, 0xff66_b0ff, 17.0 * k) }
     }
     // Where the number leads; click to choose another place.
     let place = if u.packs.len() > 0 { "LeagueSkins: ${u.packs}" } else if u.english { "Choose your LeagueSkins folder" } else { "Choisir le dossier LeagueSkins" }
     let room = (w - (LEFT_W + RIGHT_W + 40.0) * k).max(80.0 * k)
     let pw = p.measure(0, place).min(room)
-    let near = u.spot(Box4 { x: left + 16.0 * k, y: 60.0 * k, w: pw + 8.0 * k, h: 20.0 * k }, .Where)
-    let _ = p.text(0, left + 20.0 * k, 74.0 * k, room, place, if near { INK } else { FAINT })
+    let near = !custom && u.spot(Box4 { x: left + 16.0 * k, y: 60.0 * k, w: pw + 8.0 * k, h: 20.0 * k }, .Where)
+    if !custom { let _ = p.text(0, left + 20.0 * k, 74.0 * k, room, place, if near { INK } else { FAINT }) }
     if near { p.fill(Box4 { x: left + 20.0 * k, y: 77.0 * k, w: pw, h: k.max(1.0) }, 0.0, INK) }
     // Bright effects would drown the controls without a strip behind them.
     p.fill(Box4 { x: left + 8.0 * k, y: h - 60.0 * k, w: w - (LEFT_W + RIGHT_W + 16.0) * k, h: 54.0 * k }, 14.0 * k, if u.backdrop == 0 { 0xb018_1214 } else { 0xf018_1214 })

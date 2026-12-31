@@ -8,6 +8,11 @@ Versions are `major.minor.patch`, by what a release means to someone using Vitri
 
 The biggest change decides. Changes nobody sees while using it (tests, tools, documents) don't make a release by themselves.
 
+## 2.0.1 (31 December 2026)
+
+- Fixed: abilities of eight champions whose animations are numbered in another order played each other's: Cho'Gath, Malphite, Zilean, Singed, Bard, Vi, Naafiri and Xerath.
+- Fixed: some spells aimed at the ground went off on the champion, such as Cho'Gath's spikes, Veigar's cage and Trundle's pillar.
+
 ## 2.0.0 (31 December 2026)
 
 Abilities play whole, and most champions' spells look different from before.

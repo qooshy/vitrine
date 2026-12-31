@@ -82,6 +82,19 @@ fn Scene.read_casts(mut s: Scene) needs { Win } {
         let i: i32 = 0
         for x in items(d, get(d, o.at, "spells")) { roots.push((hash32(d, x), i)); i += 1 }
     }
+    for r in roots {
+        if r.1 >= 4 { break }
+        let one = ("", "", false)
+        if p.find(r.0) is .Some(o) {
+            let d: [u8] = p.files[o.file.to_u64()]
+            let q = get_sub(d, o.at, "mSpell")
+            let far = items(d, get(d, q, "castRange"))
+            let reach = if far.len() > 0 { num(d, far[0], 0.0) } else { 0.0 }
+            let how = sub_class(d, get(d, q, "mTargetingTypeData"))
+            one = (std.text.ascii_lower_str(text(d, get(d, o.at, "mScriptName"))).replace("_", ""), std.text.ascii_lower_str(text(d, get(d, q, "mAnimationName"))), (how == key("Area") || how == key("AreaClamped")) && reach <= 1500.0)
+        }
+        s.mains.push(move one)
+    }
     // An ability lists its spells; any that share the main one's name belong too.
     let kin: Vec<(u32, i32)> = roots.clone()
     let starts: Vec<(str, i32)> = []
@@ -155,7 +168,7 @@ fn Scene.cast_effects(s: Scene, slot: i32, turn: u32, way: str) -> Vec<(Role, u3
         let a = s.keys.lookup(c.missile) ?? 0
         let b = s.keys.lookup(c.hit) ?? 0
         if a != 0 && missile == 0 && !c.name.contains("return") && !s.is_dummy(a) { if s.props.find(a) is .Some(o) { if o.cls == vfx { missile = a } } }
-        if b != 0 && hit == 0 { if s.props.find(b) is .Some(o) { if o.cls == vfx { hit = b } } }
+        if b != 0 && hit == 0 && !s.is_dummy(b) { if s.props.find(b) is .Some(o) { if o.cls == vfx { hit = b } } }
     }
     let best: Vec<(Role, u32, u64)> = []
     if missile != 0 { best.push((.Fly, missile, 0)) }
@@ -171,7 +184,7 @@ fn Scene.cast_effects(s: Scene, slot: i32, turn: u32, way: str) -> Vec<(Role, u3
             let w = words[i]
             if w.len() == 0 { continue }
             if slot == PASSIVE && !seen && w == "passive" { seen = true; continue }
-            if is_side(w) { skip = true; break }
+            if is_side(w) || bare(w) == "sound" || bare(w) == "sfx" { skip = true; break }
             if !seen {
                 if i == 0 { continue }
                 if w == letter { seen = true } else if w.len() == 2 && w.starts_with(letter) && slot < 4 && w.ends_with("$turn") { seen = true; if turn == 1 { cost += 1 } } else if slot >= 4 && w == "attack" { seen = true }
@@ -254,6 +267,12 @@ fn Scene.stage(mut s: Scene) needs { Win } {
     for b in best { if b.0 == .Fly { flies = true } }
     if flies { trip = std.f32.clamp(if trip > 0.0 { trip } else { 0.45 }, 0.12, 1.6) } else { trip = 0.0 }
     let land = delay + trip
+    // Aimed at the ground, whatever its effect is called: Cho'Gath's spikes are named after the cast but rise where he points.
+    if slot < 4 && slot.to_u64() < s.mains.len() && s.mains[slot.to_u64()].2 {
+        let (away, main): (bool, bool) = (false, false)
+        for b in best { match b.0 { .Tell | .Fly | .Beam | .Hit | .Blast | .Area | .Left => away = true, .Main => main = true, _ => () } }
+        if !away { for b in mut best { if b.0 == .Main || (b.0 == .Cast && !main) { b.0 = .Area } } }
+    }
     let end: f32 = 0.0
     for b in best {
         let twice = had.contains(b.1)

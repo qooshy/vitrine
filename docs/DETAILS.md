@@ -46,6 +46,7 @@ In game, many auras, body parts, textures and colours depend on a condition: the
 The buttons under the champion play whole abilities. Vitrine builds them for each champion from three sources, in this order: the names of the animations, the champion's spell records, and the animation tree.
 
 - **The tree:** many spells are a sequence (windup, loop, winddown), layers over parts of the body, a pick of variants, or a choice by state. Vitrine plays these as the game does, with a short blend between steps, and includes the effects hung on the whole sequence. A loop is held for about two seconds. The same tree makes the combined animations in the list.
+- **Order:** `Spell1` to `Spell4` are usually Q W E R, but not for all: Cho'Gath's Q is `Spell4`. The records say so, and some of them are leftovers, so Vitrine follows a swap only if it fits with the others and the sounds and effects the animations start don't name another ability.
 - **Variants:** animations such as `Spell1_Dash` or `Spell3B` become further clicks on the same button. Turns, runs and one-clip-per-angle versions are left out. The names are Riot's own, so some variants are odd ones.
 - **Charged spells** go off when they are let go, others with the cast.
 - **No animation:** some abilities have none (Garen's W), so the champion stands while the effects play.
@@ -54,6 +55,7 @@ The game starts most of a spell's effects from its spell code, not from the anim
 
 - The champion's spell records name the missile and hit effect, the cast time, speed and hand it leaves from.
 - The other layers (cast, ground marker, beam, impact, area) are matched by name, such as `Ezreal_Base_R_cas`, one of each kind. That includes what a spell leaves standing for a while, like Syndra's spheres. A clip's own effects are never doubled.
+- Spells the records call aimed at an area land ahead, even when their only effect is named after the cast.
 - Missiles fly along their own axis, and rings, orbits and meshes turn with them. One that has a ground marker, a fixed flight time and no hand to leave from drops from the sky; that rule is a guess. A beam on a missile leads back to the hand that threw it.
 - The timeline runs on until the last effect ends, with the skin back in its idle pose, and the camera moves ahead to keep it in view.
 

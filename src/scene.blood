@@ -18,6 +18,8 @@ pub struct Motion {
     nearest: bool
     state: (u64, Val)
     mask: u32
+    /// The sounds it plays, which carry the spell's own name.
+    said: Vec<str>
     /// The ability it belongs to: 0 to 3 for Q W E R, 4 basic attack, 5 critical, -1 none.
     slot: i32
 }
@@ -48,6 +50,8 @@ pub struct Scene {
     masks: Vec<(u32, Vec<f32>)>
     /// Which animation the game's spell records name for which ability.
     marks: Vec<(u32, i32)>
+    /// Of each ability's main spell: its own name, the animation its record gives, and whether it is aimed at the ground.
+    mains: Vec<(str, str, bool)>
     skills: Vec<Skill>
     /// The button and variant playing, or -1, and the ability on screen either way.
     skill: i32
@@ -129,7 +133,7 @@ pub struct Scene {
 
 pub fn Scene.new(root: str) -> Scene {
     Scene {
-        root: root.clone(), wad: .None, over: .None, used: [], lost: [], more: [], more_tried: false, wide: [], wide_tried: false, props: Props.new(), model: .None, size: 1.0, motions: [], motion_at: Map.new(), masks: [], marks: [], skills: [], skill: -1, way: 0, slot: -1, legs: [], reel: [], line: [], sights: [], snaps: [], release: 0.0, held: 0.0, charged: false, effects: [], keys: Map.new(), standing: [], mats: [], shaders: Shaders.new(), floor: true, self_light: 0.0, tags: [], mat_src: [], blank: Map.new(), mood: Mood.new(), forms: [], auras: [], gears: [], born_hidden: [], gear_show: [], gear_hide: [], own_keys: Map.new(), own_standing: [], next_check: 0.0, clock: 0.0, uid: 0, points: Map.new(), rigs: [], rig_at: Map.new(), tex: Map.new(), solids: Map.new()
+        root: root.clone(), wad: .None, over: .None, used: [], lost: [], more: [], more_tried: false, wide: [], wide_tried: false, props: Props.new(), model: .None, size: 1.0, motions: [], motion_at: Map.new(), masks: [], marks: [], mains: [], skills: [], skill: -1, way: 0, slot: -1, legs: [], reel: [], line: [], sights: [], snaps: [], release: 0.0, held: 0.0, charged: false, effects: [], keys: Map.new(), standing: [], mats: [], shaders: Shaders.new(), floor: true, self_light: 0.0, tags: [], mat_src: [], blank: Map.new(), mood: Mood.new(), forms: [], auras: [], gears: [], born_hidden: [], gear_show: [], gear_hide: [], own_keys: Map.new(), own_standing: [], next_check: 0.0, clock: 0.0, uid: 0, points: Map.new(), rigs: [], rig_at: Map.new(), tex: Map.new(), solids: Map.new()
         clip: Clip.empty(), order: [], shine: (0, 0), shine_c: [], probed: false, motion: -1, body: "", casts: [], casts_read: false, kids: [], acts: [], tail: 0.0, rest: Clip.empty(), rest_at: -1, time: 0.0, playing: true, repeat: true, speed: 1.0, show_fx: true, systems: [], solo: -1, world: [], rows: [], rand: Rand { s: 0x9E37_79B9 }, names: [], extras: [], missing: 0, dirty: true
     }
 }
@@ -298,6 +302,7 @@ pub fn Scene.clear(mut s: Scene) needs { Win } {
     s.motion_at = Map.new()
     s.masks.clear()
     s.marks.clear()
+    s.mains.clear()
     s.skills.clear()
     s.skill = -1
     s.way = 0
@@ -522,7 +527,7 @@ fn Scene.read_motions(mut s: Scene, link: u32) {
         if file == 0 && how == ONE_CLIP { continue }
         let h = hash32(d, p.0)
         let name = s.name_of(h)
-        let m = Motion { hash: h, lower: std.text.ascii_lower_str(name), name: move name, file, cues: [], peeks: [], snaps: [], how, kids: [], vals: [], want: 0.0, nearest: false, state: (0, NONE), mask: hash32(d, get(d, st, "mMaskDataName")), slot: -1 }
+        let m = Motion { hash: h, lower: std.text.ascii_lower_str(name), name: move name, file, cues: [], peeks: [], snaps: [], how, kids: [], vals: [], want: 0.0, nearest: false, state: (0, NONE), mask: hash32(d, get(d, st, "mMaskDataName")), said: [], slot: -1 }
         read_kids(d, st, o.file.to_u64(), mut m)
         for e in pairs(d, get(d, st, "mEventDataMap")) {
             let c = sub_class(d, e.1)
@@ -535,6 +540,7 @@ fn Scene.read_motions(mut s: Scene, link: u32) {
                 for b in list { m.cues.push(Cue { effect, bone: hash32(d, get(d, sub(d, b), "mBoneName")), aim: hash32(d, get(d, sub(d, b), "mTargetBoneName")), from, until, kill: flag(d, q, "mIsKillEvent"), lent: false }) }
                 if list.len() == 0 { m.cues.push(Cue { effect, bone: 0, aim: 0, from, until, kill: flag(d, q, "mIsKillEvent"), lent: false }) }
             }
+            if c == key("SoundEventData") { m.said.push(std.text.ascii_lower_str(text(d, get(d, q, "mSoundName"))).replace("_", "")) }
             if c == key("SubmeshVisibilityEventData") { m.peeks.push(Peek { show: hashes(d, get(d, q, "mShowSubmeshList")), hide: hashes(d, get(d, q, "mHideSubmeshList")), from, until }) }
             if c == key("JointSnapEventData") { m.snaps.push(Snap { who: hash32(d, get(d, q, "mJointNameToOverride")), to: hash32(d, get(d, q, "mJointNameToSnapTo")), from, until }) }
         }

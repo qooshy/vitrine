@@ -1,0 +1,343 @@
+namespace vitrine
+
+/// The champion's own body first, then its pets, summons and forms.
+fn select(mut u: Ui, mut s: Scene, id: u32, body: str) needs { Win } {
+    let alias = ""
+    let title = ""
+    for i in 0..u.champs.len() {
+        let c = u.champs[i]
+        if c.id != id / 1000 { continue }
+        alias = c.alias.clone()
+        u.open = i.to_i32()
+        for k in c.skins { if k.id == id { title = k.name.clone() } }
+    }
+    if alias.len() == 0 { return }
+    let keep = u.body.len() > 0 && u.body == body && u.skin / 1000 == id / 1000
+    let first = body.len() == 0 || std.text.ascii_lower_str(body) == std.text.ascii_lower_str(alias)
+    let name = if first { alias.clone() } else { body.clone() }
+    u.note = ""
+    s.load(alias, std.text.ascii_lower_str(name), id % 1000) catch { Bad { why } => u.note = why }
+    u.bodies = [alias.clone()]
+    for e in s.extras_of(alias) { u.bodies.push(e.clone()) }
+    if (u.tab == 4 && u.bodies.len() < 2) || (u.tab == 3 && s.forms.len() == 0) { u.tab = 0 }
+    u.skin = id
+    u.body = move name
+    if !keep { u.right = 0.0 }
+    u.frame_model(s)
+    u.filter()
+    Win.title("$title ($id) \u{2013} Vitrine")
+    let _ = std.mem.trim_heap()
+}
+
+fn act(mut u: Ui, mut s: Scene, a: Act) needs { Win } {
+    match a {
+        .Champ(i) => { u.open = if u.open == i.to_i32() { -1 } else { i.to_i32() }; u.filter() }
+        .Skin(id) => { let b = u.body.clone(); if u.skin / 1000 == id / 1000 { select(mut u, mut s, id, b) } else { select(mut u, mut s, id, "") } }
+        .Tab(i) => { u.tab = i; u.right = 0.0 }
+        .Item(i) => pick(mut u, mut s, i)
+        .Play => { s.playing = !s.playing; if s.playing && !s.repeat && s.time >= s.length() { let m = s.motion; s.play(m) } }
+        .Speed => s.speed = if s.speed == 1.0 { 1.5 } else if s.speed == 1.5 { 2.0 } else if s.speed == 2.0 { 0.25 } else if s.speed == 0.25 { 0.5 } else { 1.0 }
+        .Repeat => s.repeat = !s.repeat
+        .Effects => { s.show_fx = !s.show_fx; let t = s.time; s.seek(t) }
+        .Backdrop => set_backdrop(mut u, mut s, (u.backdrop + 1) % BACKDROPS.len())
+        .Language => { u.english = !u.english; let root = s.root.clone(); u.champs = load_catalog(root, if u.english { "default" } else { "fr_fr" }) catch { Bad { why } => { u.note = why; [] } }; u.open = -1; for i in 0..u.champs.len() { if u.champs[i].id == u.skin / 1000 { u.open = i.to_i32() } }; u.filter() }
+        .Reset => { u.look = u.fit; u.dist = u.fit_dist; u.yaw = 0.35; u.pitch = 0.16 }
+        .Clear => { u.query = ""; u.left = 0.0; u.filter() }
+        _ => ()
+    }
+    s.dirty = true
+}
+fn set_backdrop(mut u: Ui, mut s: Scene, i: u64) needs { Win } {
+    u.backdrop = i
+    s.floor = i == 0
+    Win.backdrop(BACKDROPS[i])
+}
+fn pick(mut u: Ui, mut s: Scene, i: u32) needs { Win } {
+    match u.tab {
+        0 => { if s.solo >= 0 { s.solo_effect(-1) }; s.playing = true; s.play(i.to_i32() - 1) }
+        1 => s.solo_effect(i.to_i32())
+        2 => {
+            // The first click overrides the animation's own choice, so it always changes what shows.
+            let show = if s.model is .Some(m) { s.shown(m.parts[i.to_u64()]) } else { false }
+            if !(s.model is .None) { s.set_part(i.to_u64(), !show) }
+        }
+        3 => s.switch_form(i.to_u64())
+        _ => { let b = u.bodies[i.to_u64()].clone(); let id = u.skin; select(mut u, mut s, id, b) }
+    }
+}
+fn Scene.set_part(mut s: Scene, i: u64, on: bool) {
+    let m = std.mem.take(mut s.model)
+    if m is .Some(x) { let y = x; y.parts[i].on = on; y.parts[i].base_on = !on; s.model = .Some(move y) }
+}
+
+fn on_event(mut u: Ui, mut s: Scene, mut p: Paint, e: Event) -> bool needs { Win } {
+    let k = p.k
+    let w = Win.width()
+    let h = Win.height()
+    let (x, y) = (e.x.to_f32(), e.y.to_f32())
+    match e.kind {
+        1 => {
+            let (dx, dy) = (x - u.mx, y - u.my)
+            u.mx = x
+            u.my = y
+            match u.grab {
+                .Orbit => { u.yaw += dx * 0.008 / k; u.pitch = std.f32.clamp(u.pitch + dy * 0.008 / k, -1.5, 1.5) }
+                .Pan => { let c = u.camera(k, w, h); let f = u.dist / (h * 1.2); u.look = u.look.minus(c.1.right.scale(dx * f)).add(c.1.up.scale(dy * f)) }
+                .Scrub => scrub(mut u, mut s, k, w, h)
+                _ => ()
+            }
+        }
+        15 => { u.mx = -1.0; u.my = -1.0 }
+        2 => {
+            u.mx = x
+            u.my = y
+            let hit: Act = .Nothing
+            for q in u.spots { if q.area.has(x, y) && (y > 56.0 * k || q.area.y < 56.0 * k) { hit = q.act } }
+            if hit == .Scrub { s.playing = false; u.grab = .Scrub; scrub(mut u, mut s, k, w, h) } else if hit != .Nothing { act(mut u, mut s, hit) } else if x > LEFT_W * k && x < w - RIGHT_W * k { u.grab = .Orbit }
+        }
+        4 | 13 => { u.mx = x; u.my = y; if x > LEFT_W * k && x < w - RIGHT_W * k { u.grab = .Pan } }
+        3 | 5 | 14 => u.grab = .None
+        6 => {
+            let n = e.a.to_f32() / 120.0
+            if x < LEFT_W * k { u.left -= n * 84.0 * k } else if x > w - RIGHT_W * k { u.right -= n * 84.0 * k } else { u.dist = std.f32.clamp(u.dist * std.f32.pow(0.88, n), 20.0, 8000.0) }
+        }
+        7 => {
+            if e.a == 8 { let n = u.query.len(); if n > 0 { n -= 1; while n > 0 && !u.query.is_char_boundary(n) { n -= 1 }; u.query = u.query[0..n].clone() } } else if e.a >= 33 || (e.a == 32 && u.query.len() > 0) { u.query.push_scalar(e.a.to_u32()) } else if e.a == 32 { act(mut u, mut s, .Play); return true } else { return true }
+            u.left = 0.0
+            u.filter()
+        }
+        8 => match e.a {
+            27 => act(mut u, mut s, .Clear)
+            38 | 40 => step_skin(mut u, mut s, e.a == 40)
+            13 => { for r in u.rows.clone() { if r.kind > 0 { let id = u.champs[r.champ.to_u64()].skins[r.skin.to_u64()].id; select(mut u, mut s, id, ""); break } } }
+            _ => ()
+        }
+        9 => if e.a == 1 { p.k = Win.scale(); let _ = Win.font(mut p.glyphs) }
+        10 => return false
+        _ => ()
+    }
+    s.dirty = true
+    true
+}
+/// Up and down arrows walk through the skins in the list.
+fn step_skin(mut u: Ui, mut s: Scene, down: bool) needs { Win } {
+    let ids: Vec<u32> = []
+    for r in u.rows { if r.kind > 0 { ids.push(u.champs[r.champ.to_u64()].skins[r.skin.to_u64()].id) } }
+    if ids.len() == 0 { return }
+    let at = ids.find_index({ x => x == u.skin }) ?? 0
+    let to = if down { at + 1 } else if at > 0 { at - 1 } else { 0 }
+    if to < ids.len() && to != at { act(mut u, mut s, .Skin(ids[to])) }
+}
+fn scrub(mut u: Ui, mut s: Scene, k: f32, w: f32, h: f32) needs { Win } {
+    let t = u.track(k, w, h)
+    s.seek(std.f32.clamp((u.mx - t.x) / t.w, 0.0, 1.0) * s.length())
+}
+
+fn arg(name: str) -> str needs { std.sys.Env } {
+    let a = std.os.args()
+    for i in 0..a.len() { if a[i] == name && i + 1 < a.len() { return a[i + 1].clone() } }
+    ""
+}
+
+/// `--league PATH`, the usual folder, or the path the Riot client recorded.
+fn find_league() -> str needs { std.sys.Env, std.sys.Fs } {
+    let given = arg("--league")
+    if given.len() > 0 { return given.replace("\\", "/") }
+    let usual = "C:/Riot Games/League of Legends"
+    if std.sys.Fs.exists("$usual/Game") catch { _ => false } { return usual }
+    let notes = std.sys.Fs.read_text("C:/ProgramData/Riot Games/Metadata/league_of_legends.live/league_of_legends.live.product_settings.yaml") catch { _ => "" }
+    for l in notes.lines() { if l.starts_with("product_install_full_path:") { return l.split("\"").get(1) ?? usual } }
+    usual
+}
+
+/// Loads every skin, animation and effect of champions `from..to` and lists what fails.
+fn check_all(mut u: Ui, mut s: Scene, from: u64, to: u64, deep: bool) -> str needs { Win } {
+    let out = ""
+    let (skins, clips, effects, bad): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let missing: u64 = 0
+    let forms: u64 = 0
+    let real: u64 = 0
+    let imitated: u64 = 0
+    let staged: u64 = 0
+    let spells: u64 = 0
+    for i in from..std.num.min(to, u.champs.len()) {
+        let alias = u.champs[i].alias.clone()
+        let bodies: Vec<str> = [alias.clone()]
+        for e in s.extras_of(alias) { bodies.push(e.clone()) }
+        let seen: Set<u64> = []
+        for k in 0..u.champs[i].skins.len() {
+            let id = u.champs[i].skins[k].id
+            for b in bodies {
+                if !(b == alias) && !deep { continue }
+                let why = ""
+                s.load(alias, std.text.ascii_lower_str(b), id % 1000) catch { Bad { why: w } => why = w }
+                if why.len() > 0 { if b == alias || !why.starts_with("Missing file") { bad += 1; out.push("$id $b: $why\n") }; continue }
+                skins += 1
+                for r in s.mats { if r.real is .None { imitated += 1 } else { real += 1 } }
+                if deep {
+                    for m in 0..s.motions.len() {
+                        let f = s.motions[m].file
+                        if !seen.insert(f) { continue }
+                        clips += 1
+                        let d = s.fetch(f) catch { Bad { why: w } => { bad += 1; out.push("$id $b clip ${s.motions[m].name}: $w\n"); continue } }
+                        let c = load_anm(d) catch { Bad { why: w } => { bad += 1; out.push("$id $b clip ${s.motions[m].name}: $w\n"); continue } }
+                        if c.length <= 0.0 { bad += 1; out.push("$id $b clip ${s.motions[m].name}: empty\n") }
+                    }
+                    let eye = Eye { pos: v3(0.0, 100.0, 500.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), front: v3(0.0, 0.0, -1.0) }
+                    let v: Vec<f32> = []
+                    let w: Vec<Draw> = []
+                    for f in 0..s.forms.len() { forms += 1; s.switch_form(f); for _n in 0..3u64 { s.advance(0.1) } }
+                    // Every attack and spell, played to its end with what it launches.
+                    for m in 0..s.motions.len() {
+                        if spell_slot(s.motions[m].lower) < 0 { continue }
+                        spells += 1
+                        s.play(m.to_i32())
+                        if s.acts.len() == 0 { continue }
+                        staged += 1
+                        let laps = (s.length() * 10.0).to_u64() + 1
+                        for _n in 0..laps { s.advance(0.1) }
+                        v.clear()
+                        w.clear()
+                        for q in 0..s.systems.len() { s.systems[q].build(0, eye, mut v, mut w) }
+                        for x in v { if x != x { bad += 1; out.push("$id $b spell ${s.motions[m].name}: not a number\n"); break } }
+                    }
+                    for e in 0..s.effects.len() {
+                        if !seen.insert(s.effects[e].hash.to_u64()) { continue }
+                        effects += 1
+                        s.solo_effect(e.to_i32())
+                        for _n in 0..6u64 { s.advance(0.1) }
+                        v.clear()
+                        w.clear()
+                        for q in 0..s.systems.len() { s.systems[q].build(0, eye, mut v, mut w) }
+                        for x in v { if x != x { bad += 1; out.push("$id $b effect ${s.effects[e].name}: not a number\n"); break } }
+                    }
+                }
+                if s.missing > 0 { missing += s.missing.to_u64(); out.push("$id $b: ${s.missing} missing images or meshes\n") }
+            }
+        }
+    }
+    s.clear()
+    "loaded $skins clips $clips effects $effects failed $bad missing $missing forms $forms real $real imitated $imitated spells $spells staged $staged\n$out"
+}
+
+/// Average time of each stage of a frame, in microseconds, over 300 frames.
+fn stages(mut u: Ui, mut s: Scene, mut p: Paint) -> str needs { Win } {
+    let v: Vec<f32> = []
+    let draws: Vec<Draw> = []
+    let sum: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let (w, h) = (Win.width(), Win.height())
+    for _i in 0..300u64 {
+        let a = Win.time()
+        s.pose()
+        let b = Win.time()
+        s.advance(1.0 / 60.0)
+        let c = Win.time()
+        let cam = u.camera(p.k, w, h)
+        cam.0[19] = s.self_light
+        Win.begin(cam.0)
+        s.draw(cam.1, cam.0, mut v, mut draws)
+        let d = Win.time()
+        u.draw(mut p, s, w, h)
+        let e = Win.time()
+        Win.ui(p.v)
+        Win.flush()
+        let f = Win.time()
+        sum[0] += b - a
+        sum[1] += c - b
+        sum[2] += d - c
+        sum[3] += e - d
+        sum[4] += f - e
+    }
+    let out = ""
+    let names = ["pose", "advance", "scene", "interface", "submit"]
+    for i in 0..5u64 { out.push("${names[i]} ${(sum[i] / 300.0 * 1000000.0).to_u64()} us\n") }
+    out.push("systems ${s.systems.len()} draws ${draws.len()} vertices ${v.len() / 16}\n")
+    out
+}
+
+pub fn main() -> u8 {
+    provide { Win, std.sys.SystemEnv, std.sys.SystemFs } { run() }
+}
+
+fn run() -> u8 needs { Win, std.sys.Env, std.sys.Fs } {
+    let shot = arg("--shot")
+    let check = arg("--check")
+    let quiet = shot.len() > 0 || check.len() > 0 || arg("--bench").len() > 0 || arg("--list").len() > 0
+    if Win.init(if quiet { 1 } else { 0 }) != 0 { return 1 }
+    let p = Paint { v: [], glyphs: Vec.filled(3 * GLYPHS * 7, 0.0), k: Win.scale(), clip: Box4 { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let _ = Win.font(mut p.glyphs)
+    let u = Ui.new()
+    let s = Scene.new(find_league())
+    u.champs = load_catalog(s.root, "default") catch { Bad { why } => { u.note = "$why. Start with --league \"path to League of Legends\"."; [] } }
+    u.filter()
+    if check.len() > 0 {
+        let from = std.num.parse_u64(arg("--from")) ?? 0
+        let to = std.num.parse_u64(arg("--to")) ?? 1000
+        let r = check_all(mut u, mut s, from, to, arg("--deep") == "1")
+        std.sys.write_text(check, r) catch { _ => () }
+        return 0
+    }
+    let want = std.num.parse_u64(arg("--skin")) ?? 0
+    if want > 0 { select(mut u, mut s, want.to_u32(), arg("--body")) }
+    let clip = std.text.ascii_lower_str(arg("--anim"))
+    if clip == "rest" { s.play(-1) }
+    if clip.len() > 0 { for i in 0..s.motions.len() { if s.motions[i].lower == clip { s.play(i.to_i32()); break } } }
+    let part = std.text.ascii_lower_str(arg("--hide"))
+    if part.len() > 0 { let n: Vec<str> = part.split(","); let at: Vec<u64> = []; if s.model is .Some(m) { for i in 0..m.parts.len() { if n.contains(std.text.ascii_lower_str(m.parts[i].name)) { at.push(i) } } }; for i in at { s.set_part(i, false) } }
+    let form = std.text.ascii_lower_str(arg("--form"))
+    if form.len() > 0 { u.tab = 3; for i in 0..s.forms.len() { if std.text.ascii_lower_str(s.forms[i].name) == form { s.switch_form(i) } } }
+    let list = arg("--list")
+    if list.len() > 0 { let out = ""; for f in s.forms { out.push("${f.name} x${f.stacks.to_u32()} on=${f.on}\n") }; for i in 0..s.mats.len() { if s.mats[i].real is .None { out.push("imitated ${s.name_of(s.mat_src[i].0)}: ${s.why_not(s.mat_src[i].0)}\n") } }; if s.model is .Some(x) { for p in x.parts { if s.shown(p) { out.push("part ${p.name} mat ${p.mat}\n") } } }; for a in s.auras { out.push("aura on=${a.on} effects=${a.effects.len()} show=${a.show.len()} hide=${a.hide.len()}\n") }; for m in 0..s.motions.len() { if spell_slot(s.motions[m].lower) >= 0 { s.play(m.to_i32()); out.push("spell ${s.motions[m].name} ${time_text(s.clip.length)}+${time_text(s.tail)}:"); for a in s.acts { let n = ""; for e in s.effects { if e.hash == a.effect { n = e.name.clone() } }; out.push(" $n@${time_text(a.at)}") }; out.push("\n") } }; std.sys.write_text(list, out) catch { _ => () }; return 0 }
+    let effect = std.text.ascii_lower_str(arg("--fx"))
+    if effect.len() > 0 { u.tab = 1; for i in 0..s.effects.len() { if s.effects[i].lower == effect { s.solo_effect(i.to_i32()); break } } }
+    let turn = std.num.parse_f64(arg("--yaw")) ?? 0.35
+    u.yaw = turn.to_f32()
+    let zoom = std.num.parse_f64(arg("--zoom")) ?? 1.0
+    u.dist /= zoom.to_f32()
+    if quiet {
+        let t = (std.num.parse_f64(arg("--time")) ?? 0.0).to_f32()
+        if effect.len() > 0 { let n = (t * 60.0).to_u64(); for _i in 0..n { s.advance(1.0 / 60.0) } } else { s.seek(t) }
+    }
+    let v: Vec<f32> = []
+    let draws: Vec<Draw> = []
+    let last = Win.time()
+    let first = true
+    let bench = arg("--bench")
+    if bench.len() > 0 { std.sys.write_text(bench, stages(mut u, mut s, mut p)) catch { _ => () }; return 0 }
+    let e = Event { kind: 0, x: 0, y: 0, a: 0 }
+    while true {
+        while Win.poll(mut e) != 0 { if !on_event(mut u, mut s, mut p, e) { return 0 } }
+        let moving = s.moving() && Win.visible() != 0
+        if (moving || s.dirty) && !quiet && Win.visible() != 0 { Win.ready() }
+        let now = Win.time()
+        let step = (now - last).to_f32().min(0.1)
+        if moving { s.advance(step) }
+        last = now
+        if (s.dirty || moving) && Win.visible() != 0 {
+            s.dirty = false
+            let w = Win.width()
+            let h = Win.height()
+            let ahead = s.reach() * 0.5
+            u.lean = if moving && !quiet { u.lean + (ahead - u.lean) * (step * 5.0).min(1.0) } else { ahead }
+            let c = u.camera(p.k, w, h)
+            c.0[19] = s.self_light
+            // An effect shown by itself stands at the origin, so nothing is cut off there.
+            c.0.push(if s.solo >= 0 { -1.0e9 } else { -3.0 })
+            Win.begin(c.0)
+            if !(s.model is .None) { s.draw(c.1, c.0, mut v, mut draws) }
+            u.draw(mut p, s, w, h)
+            Win.ui(p.v)
+            if quiet { let _ = Win.shot(shot); return 0 }
+            Win.present()
+            if first {
+                first = false
+                let log = arg("--startup")
+                if log.len() > 0 { std.sys.write_text(log, "${Win.uptime().to_u64()} ms\n") catch { _ => () } }
+            }
+        } else {
+            Win.wait(-1)
+            last = Win.time()
+        }
+    }
+    0
+}

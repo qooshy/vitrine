@@ -1,0 +1,5 @@
+dist/
+native/shaders.inc
+native/*.tmp
+tmp/
+__pycache__/

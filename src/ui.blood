@@ -1,0 +1,428 @@
+namespace vitrine
+
+@derive(Copy)
+pub struct Box4 { x: f32, y: f32, w: f32, h: f32 }
+pub fn Box4.has(b: Box4, x: f32, y: f32) -> bool { x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h }
+
+const INK: u32 = 0xfff2_ecee
+const DIM: u32 = 0xff9e_9299
+const FAINT: u32 = 0xff6e_646b
+const PANEL: u32 = 0xff1e_1719
+const FIELD: u32 = 0xff30_262a
+const HOVER: u32 = 0x18ff_ffff
+const PICK: u32 = 0xff52_3a45
+const GOLD: u32 = 0xff6c_b8f2
+
+/// Flat 2D drawing: rounded boxes and text, batched into one draw call.
+pub struct Paint { v: Vec<u8>, glyphs: Vec<f32>, k: f32, clip: Box4 }
+
+fn Paint.vertex(mut p: Paint, x: f32, y: f32, u: f32, w: f32, c: u32, a: f32, b: f32, r: f32) {
+    p.v.push_u32_le(x.to_bits())
+    p.v.push_u32_le(y.to_bits())
+    p.v.push_u32_le(u.to_bits())
+    p.v.push_u32_le(w.to_bits())
+    p.v.push_u32_le(c)
+    p.v.push_u32_le(a.to_bits())
+    p.v.push_u32_le(b.to_bits())
+    p.v.push_u32_le(r.to_bits())
+}
+pub fn Paint.fill(mut p: Paint, b: Box4, radius: f32, c: u32) {
+    let (x0, y0) = (b.x.max(p.clip.x), b.y.max(p.clip.y))
+    let (x1, y1) = ((b.x + b.w).min(p.clip.x + p.clip.w), (b.y + b.h).min(p.clip.y + p.clip.h))
+    if x1 <= x0 || y1 <= y0 { return }
+    let (cx, cy) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    let (hw, hh) = (b.w * 0.5, b.h * 0.5)
+    let r = radius.min(hw).min(hh)
+    p.vertex(x0, y0, x0 - cx, y0 - cy, c, hw, hh, r)
+    p.vertex(x1, y0, x1 - cx, y0 - cy, c, hw, hh, r)
+    p.vertex(x0, y1, x0 - cx, y1 - cy, c, hw, hh, r)
+    p.vertex(x1, y1, x1 - cx, y1 - cy, c, hw, hh, r)
+}
+/// A right-pointing triangle, drawn as a quad with two corners joined.
+pub fn Paint.arrow(mut p: Paint, x: f32, y: f32, s: f32, c: u32) {
+    p.vertex(x, y, 0.0, 0.0, c, 99.0, 99.0, 0.0)
+    p.vertex(x + s, y + s * 0.5, 0.0, 0.0, c, 99.0, 99.0, 0.0)
+    p.vertex(x, y + s, 0.0, 0.0, c, 99.0, 99.0, 0.0)
+    p.vertex(x, y + s, 0.0, 0.0, c, 99.0, 99.0, 0.0)
+}
+const GLYPHS: u64 = 240
+const EXTRA: [u32; 16] = [0x152, 0x153, 0x160, 0x161, 0x178, 0x17D, 0x17E, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x2022, 0x2122]
+fn glyph(c: u32) -> u64 {
+    if c >= 32 && c < 256 { return (c - 32).to_u64() }
+    for i in 0..EXTRA.len() { if EXTRA[i] == c { return 224 + i } }
+    31
+}
+pub fn Paint.measure(p: Paint, font: u64, s: str) -> f32 {
+    let w: f32 = 0.0
+    for ch in s.chars() { let c: u32 = ch; w += p.glyphs[(font * GLYPHS + glyph(c)) * 7] }
+    w
+}
+/// Draws one line with its baseline at `y`, ending in an ellipsis when it would pass `wide`.
+pub fn Paint.text(mut p: Paint, font: u64, x: f32, y: f32, wide: f32, s: str, c: u32) -> f32 {
+    let at = x.round()
+    let base = y.round()
+    let dots = p.glyphs[(font * GLYPHS + 237) * 7]
+    let cut = p.measure(font, s) > wide
+    for ch in s.chars() {
+        let code: u32 = ch
+        let i = (font * GLYPHS + glyph(code)) * 7
+        if cut && at + p.glyphs[i] + dots > x + wide { p.glyph_at(font * GLYPHS + 237, at, base, c); break }
+        p.glyph_at(i / 7, at, base, c)
+        at += p.glyphs[i]
+    }
+    at - x
+}
+fn Paint.glyph_at(mut p: Paint, g: u64, x: f32, y: f32, c: u32) {
+    let i = g * 7
+    let (gx, gy, w, h, u, v) = (x + p.glyphs[i + 1], y + p.glyphs[i + 2], p.glyphs[i + 3], p.glyphs[i + 4], p.glyphs[i + 5], p.glyphs[i + 6])
+    let y0 = gy.max(p.clip.y)
+    let y1 = (gy + h).min(p.clip.y + p.clip.h)
+    if y1 <= y0 { return }
+    let v0 = v + (y0 - gy)
+    let v1 = v + (y1 - gy)
+    p.vertex(gx, y0, u, v0, c, 0.0, 0.0, -1.0)
+    p.vertex(gx + w, y0, u + w, v0, c, 0.0, 0.0, -1.0)
+    p.vertex(gx, y1, u, v1, c, 0.0, 0.0, -1.0)
+    p.vertex(gx + w, y1, u + w, v1, c, 0.0, 0.0, -1.0)
+}
+
+/// What a click on a spot does.
+@derive(Copy, Eq)
+pub enum Act { Nothing, Champ { i: u32 }, Skin { id: u32 }, Tab { i: u32 }, Item { i: u32 }, Play, Scrub, Speed, Repeat, Effects, Backdrop, Language, Reset, Clear }
+@derive(Copy)
+pub struct Spot { area: Box4, act: Act }
+
+@derive(Copy)
+pub struct Row { kind: u32, champ: u32, skin: u32 }
+
+@derive(Copy, Eq)
+pub enum Grab { None, Orbit, Pan, Scrub, BarLeft, BarRight }
+
+pub struct Ui {
+    champs: Vec<Champ>
+    english: bool
+    query: str
+    rows: Vec<Row>
+    open: i32
+    skin: u32
+    body: str
+    bodies: Vec<str>
+    tab: u32
+    left: f32
+    right: f32
+    mx: f32
+    my: f32
+    grab: Grab
+    spots: Vec<Spot>
+    yaw: f32
+    pitch: f32
+    dist: f32
+    /// How far the view has moved ahead to keep a spell in frame.
+    lean: f32
+    look: V3
+    fit: V3
+    fit_dist: f32
+    note: str
+    /// Which of BACKDROPS is behind the skin.
+    backdrop: u64
+}
+/// Backgrounds as 0xAABBGGRR: the usual dark, green screen, blue screen, white, grey.
+pub const BACKDROPS: [u32; 5] = [0xff18_1213, 0xff00_ff00, 0xffff_0000, 0xffff_ffff, 0xff80_8080]
+
+pub fn Ui.new() -> Ui {
+    Ui { champs: [], english: true, query: "", rows: [], open: -1, skin: 0, body: "", bodies: [], tab: 0, left: 0.0, right: 0.0, mx: -1.0, my: -1.0, grab: .None, spots: [], yaw: 0.35, pitch: 0.16, dist: 500.0, lean: 0.0, look: ZERO, fit: ZERO, fit_dist: 500.0, note: "", backdrop: 0 }
+}
+
+fn all_digits(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < '0' || c > '9' { return false } }
+    b.len() > 0
+}
+fn has_words(s: str, more: str, words: Vec<str>) -> bool {
+    for w in words { if w.len() > 0 && !s.contains(w) && !more.contains(w) { return false } }
+    true
+}
+
+/// Rebuilds the visible list from the search text and the open champion.
+pub fn Ui.filter(mut u: Ui) {
+    u.rows.clear()
+    let q = fold(u.query.trim())
+    let digits = all_digits(q)
+    let words = q.split(" ")
+    let current: u32 = 0
+    for c in u.champs { for s in c.skins { if s.id == u.skin { current = if s.parent != 0 { s.parent } else { s.id } } } }
+    for ci in 0..u.champs.len() {
+        let c = u.champs[ci]
+        let n = ci.to_u32()
+        if q.len() == 0 {
+            u.rows.push(Row { kind: 0, champ: n, skin: 0 })
+            if u.open != ci.to_i32() { continue }
+            for si in 0..c.skins.len() {
+                let s = c.skins[si]
+                if s.parent == 0 { u.rows.push(Row { kind: 1, champ: n, skin: si.to_u32() }) } else if s.parent == current { u.rows.push(Row { kind: 2, champ: n, skin: si.to_u32() }) }
+            }
+            continue
+        }
+        let whole = if digits { "${c.id}".starts_with(q) && q.len() < 4 } else { has_words(c.lower, "", words) }
+        let head = false
+        if whole { u.rows.push(Row { kind: 0, champ: n, skin: 0 }); head = true }
+        for si in 0..c.skins.len() {
+            let s = c.skins[si]
+            let hit = if digits { q.len() >= 4 && "${s.id}".starts_with(q) } else { s.parent == 0 && !whole && has_words(s.lower, c.lower, words) }
+            if !hit && !(whole && u.open == ci.to_i32() && (s.parent == 0 || s.parent == current)) { continue }
+            if !head { u.rows.push(Row { kind: 0, champ: n, skin: 0 }); head = true }
+            u.rows.push(Row { kind: if s.parent == 0 { 1 } else { 2 }, champ: n, skin: si.to_u32() })
+        }
+    }
+}
+
+const LEFT_W: f32 = 290.0
+const RIGHT_W: f32 = 264.0
+const BAR_H: f32 = 64.0
+const ROW_H: f32 = 28.0
+
+fn Ui.spot(mut u: Ui, area: Box4, act: Act) -> bool {
+    u.spots.push(Spot { area, act })
+    u.grab == .None && area.has(u.mx, u.my)
+}
+
+fn scrollbar(mut p: Paint, area: Box4, at: f32, total: f32) {
+    if total <= area.h { return }
+    let h = (area.h * area.h / total).max(24.0 * p.k)
+    p.fill(Box4 { x: area.x + area.w - 6.0 * p.k, y: area.y + (area.h - h) * at / (total - area.h), w: 4.0 * p.k, h }, 2.0 * p.k, 0x40ff_ffff)
+}
+pub fn time_text(t: f32) -> str {
+    let c = (t * 100.0).round().to_u64()
+    let f = c % 100
+    "${c / 100}.${if f < 10 { "0" } else { "" }}$f"
+}
+
+/// Lays out and draws the interface, and records what each area does when clicked.
+pub fn Ui.draw(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
+    let k = p.k
+    let all = Box4 { x: 0.0, y: 0.0, w, h }
+    p.v.clear()
+    u.spots.clear()
+    p.clip = all
+    // Left: search and the list of champions and skins.
+    let lw = LEFT_W * k
+    p.fill(Box4 { x: 0.0, y: 0.0, w: lw, h }, 0.0, PANEL)
+    let field = Box4 { x: 12.0 * k, y: 12.0 * k, w: lw - 64.0 * k, h: 34.0 * k }
+    p.fill(field, 8.0 * k, FIELD)
+    let tx = field.x + 12.0 * k
+    let ty = field.y + 22.0 * k
+    if u.query.len() == 0 { let _ = p.text(1, tx, ty, field.w - 20.0 * k, if u.english { "Search a name or an id" } else { "Chercher un nom ou un id" }, FAINT) } else {
+        let used = p.text(1, tx, ty, field.w - 44.0 * k, u.query, INK)
+        p.fill(Box4 { x: tx + used + 1.0 * k, y: field.y + 8.0 * k, w: k.max(1.0), h: 18.0 * k }, 0.0, GOLD)
+        let x = Box4 { x: field.x + field.w - 30.0 * k, y: field.y, w: 30.0 * k, h: field.h }
+        let hot = u.spot(x, .Clear)
+        let _ = p.text(1, x.x + 9.0 * k, ty, 20.0 * k, "\u{d7}", if hot { INK } else { DIM })
+    }
+    let lang = Box4 { x: lw - 44.0 * k, y: field.y, w: 32.0 * k, h: field.h }
+    let hot = u.spot(lang, .Language)
+    p.fill(lang, 8.0 * k, if hot { PICK } else { FIELD })
+    let label = if u.english { "EN" } else { "FR" }
+    let _ = p.text(0, lang.x + (lang.w - p.measure(0, label)) * 0.5, lang.y + 21.0 * k, 40.0 * k, label, DIM)
+    let list = Box4 { x: 0.0, y: 56.0 * k, w: lw, h: h - 56.0 * k }
+    let rh = ROW_H * k
+    let total = u.rows.len().to_f32() * rh + 8.0 * k
+    u.left = std.f32.clamp(u.left, 0.0, (total - list.h).max(0.0))
+    p.clip = list
+    let first = (u.left / rh).to_u64()
+    for i in first..u.rows.len() {
+        let y = list.y + i.to_f32() * rh - u.left
+        if y > h { break }
+        let r = u.rows[i]
+        let b = Box4 { x: 6.0 * k, y, w: lw - 18.0 * k, h: rh - 1.0 }
+        let base = y + 19.0 * k
+        let ci = r.champ.to_u64()
+        if r.kind == 0 {
+            let on = u.open == r.champ.to_i32()
+            let over = u.spot(b, .Champ(r.champ))
+            if over { p.fill(b, 6.0 * k, HOVER) }
+            let _ = p.text(0, 16.0 * k, base, 40.0 * k, "${u.champs[ci].id}", if on { GOLD } else { FAINT })
+            let _ = p.text(1, 58.0 * k, base, b.w - 60.0 * k, u.champs[ci].name, if on { GOLD } else { INK })
+        } else {
+            let si = r.skin.to_u64()
+            let id = u.champs[ci].skins[si].id
+            let on = id == u.skin
+            let over = u.spot(b, .Skin(id))
+            if on { p.fill(b, 6.0 * k, PICK) } else if over { p.fill(b, 6.0 * k, HOVER) }
+            let x = if r.kind == 2 { 38.0 * k } else { 24.0 * k }
+            let _ = p.text(0, x, base, 60.0 * k, "$id", if on { GOLD } else { FAINT })
+            x += 52.0 * k
+            if r.kind == 2 { p.fill(Box4 { x, y: y + 8.0 * k, w: 12.0 * k, h: 12.0 * k }, 6.0 * k, u.champs[ci].skins[si].color); x += 20.0 * k }
+            let _ = p.text(1, x, base, b.x + b.w - x - 6.0 * k, u.champs[ci].skins[si].name, if on { INK } else { DIM })
+        }
+    }
+    if u.rows.len() == 0 && u.champs.len() > 0 { let _ = p.text(1, 24.0 * k, list.y + 24.0 * k, lw - 40.0 * k, if u.english { "No match" } else { "Aucun r\u{e9}sultat" }, FAINT) }
+    scrollbar(mut p, list, u.left, total)
+    p.clip = all
+    if u.note.len() > 0 { let _ = p.text(1, lw + 24.0 * k, h * 0.5, w - (LEFT_W + RIGHT_W + 48.0) * k, u.note, INK) }
+    if s.model is .None {
+        if u.note.len() == 0 {
+            let help = if u.english { ["Pick a champion, then a skin", "Drag to turn, right-drag to move, wheel to zoom", "Space plays and pauses, up and down change skin"] } else { ["Choisis un champion, puis un skin", "Glisser pour tourner, clic droit pour d\u{e9}placer, molette pour zoomer", "Espace : lecture et pause, haut et bas : skin suivant"] }
+            for i in 0..3u64 {
+                let f: u64 = if i == 0 { 2 } else { 1 }
+                let _ = p.text(f, lw + (w - lw - p.measure(f, help[i])) * 0.5, h * 0.46 + i.to_f32() * 26.0 * k, w, help[i], if i == 0 { INK } else { FAINT })
+            }
+        }
+        return
+    }
+    u.draw_right(mut p, s, w, h)
+    u.draw_bar(mut p, s, w, h)
+}
+
+pub fn Ui.count(u: Ui, s: Scene) -> u64 {
+    match u.tab { 0 => s.motions.len() + 1, 1 => s.effects.len(), 2 => if s.model is .Some(m) { m.parts.len() } else { 0 }, 3 => s.forms.len(), _ => u.bodies.len() }
+}
+fn Ui.draw_right(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
+    let k = p.k
+    let rw = RIGHT_W * k
+    let x0 = w - rw
+    let all = p.clip
+    p.fill(Box4 { x: x0, y: 0.0, w: rw, h }, 0.0, PANEL)
+    let names = if u.english { ["Animations", "Effects", "Parts", "Forms", "Models"] } else { ["Animations", "Effets", "Parties", "Formes", "Mod\u{e8}les"] }
+    let x = x0 + 8.0 * k
+    for i in 0..5u64 {
+        if (i == 3 && s.forms.len() == 0) || (i == 4 && u.bodies.len() < 2) { continue }
+        let tw = p.measure(0, names[i]) + 11.0 * k
+        let b = Box4 { x, y: 12.0 * k, w: tw, h: 34.0 * k }
+        let over = u.spot(b, .Tab(i.to_u32()))
+        let on = u.tab == i.to_u32()
+        let _ = p.text(0, x + 5.5 * k, 33.0 * k, tw, names[i], if on { INK } else if over { DIM } else { FAINT })
+        if on { p.fill(Box4 { x: x + 5.5 * k, y: 40.0 * k, w: tw - 11.0 * k, h: 2.0 * k }, k, GOLD) }
+        x += tw
+    }
+    let list = Box4 { x: x0, y: 56.0 * k, w: rw, h: h - 56.0 * k }
+    let rh = ROW_H * k
+    let n = u.count(s)
+    let total = n.to_f32() * rh + 8.0 * k
+    u.right = std.f32.clamp(u.right, 0.0, (total - list.h).max(0.0))
+    p.clip = list
+    for i in (u.right / rh).to_u64()..n {
+        let y = list.y + i.to_f32() * rh - u.right
+        if y > h { break }
+        let b = Box4 { x: x0 + 6.0 * k, y, w: rw - 18.0 * k, h: rh - 1.0 }
+        let over = u.spot(b, .Item(i.to_u32()))
+        let name = ""
+        let on = false
+        if u.tab == 0 { on = s.motion == i.to_i32() - 1; name = if i == 0 { if u.english { "Rest pose" } else { "Pose de repos" } } else { s.motions[i - 1].name.clone() } }
+        if u.tab == 1 { on = s.solo == i.to_i32(); name = s.effects[i].name.clone() }
+        if u.tab == 2 { if s.model is .Some(m) { on = s.shown(m.parts[i]); name = m.parts[i].name.clone() } }
+        if u.tab == 3 { on = s.forms[i].on || s.active(s.forms[i]); name = s.forms[i].name.clone() }
+        if u.tab == 4 { on = u.bodies[i] == u.body; name = u.bodies[i].clone() }
+        let tx = x0 + 16.0 * k
+        if u.tab == 2 || u.tab == 3 {
+            p.fill(Box4 { x: tx, y: y + 8.0 * k, w: 12.0 * k, h: 12.0 * k }, 3.0 * k, if on { GOLD } else { FIELD })
+            tx += 20.0 * k
+            if over { p.fill(b, 6.0 * k, HOVER) }
+        } else if on { p.fill(b, 6.0 * k, PICK) } else if over { p.fill(b, 6.0 * k, HOVER) }
+        let mark = u.tab == 0 && i > 0 && s.motions[i - 1].cues.len() > 0
+        let _ = p.text(1, tx, y + 19.0 * k, b.x + b.w - tx - (if mark { 18.0 * k } else { 6.0 * k }), name, if on { INK } else { DIM })
+        // A dot marks animations that carry effects.
+        if mark { p.fill(Box4 { x: b.x + b.w - 13.0 * k, y: y + 11.0 * k, w: 6.0 * k, h: 6.0 * k }, 3.0 * k, GOLD) }
+    }
+    scrollbar(mut p, list, u.right, total)
+    p.clip = all
+}
+
+pub fn Ui.track(_u: Ui, k: f32, w: f32, h: f32) -> Box4 { Box4 { x: (LEFT_W + 72.0) * k, y: h - 40.0 * k, w: (w - (LEFT_W + RIGHT_W + 432.0) * k).max(40.0 * k), h: 16.0 * k } }
+
+fn Ui.button(mut u: Ui, mut p: Paint, x: f32, y: f32, label: str, act: Act, on: bool) -> f32 {
+    let k = p.k
+    let w = p.measure(0, label) + 18.0 * k
+    let b = Box4 { x, y, w, h: 28.0 * k }
+    let over = u.spot(b, act)
+    p.fill(b, 7.0 * k, if on { PICK } else if over { FIELD } else { 0x8030_262a })
+    let _ = p.text(0, x + 9.0 * k, y + 18.0 * k, w, label, if on { INK } else { DIM })
+    w + 6.0 * k
+}
+fn Ui.draw_bar(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
+    let k = p.k
+    let left = LEFT_W * k
+    // Name and id of what is on screen.
+    let title = ""
+    for c in u.champs { if c.id != u.skin / 1000 { continue }; for q in c.skins { if q.id == u.skin { title = q.name.clone() } } }
+    // Light text is lost on bright backgrounds, so the title gets a strip there.
+    if u.backdrop != 0 { p.fill(Box4 { x: left + 8.0 * k, y: 8.0 * k, w: p.measure(2, title) + p.measure(1, "${u.skin}") + 40.0 * k, h: 54.0 * k }, 14.0 * k, if u.backdrop == 0 { 0xb018_1214 } else { 0xf018_1214 }) }
+    let tw = p.text(2, left + 20.0 * k, 34.0 * k, w - (LEFT_W + RIGHT_W + 200.0) * k, title, INK)
+    let _ = p.text(1, left + 32.0 * k + tw, 34.0 * k, 90.0 * k, "${u.skin}", GOLD)
+    if s.model is .Some(m) {
+        let info = "${m.tris} triangles \u{b7} ${m.joints.len()} ${if u.english { "bones" } else { "os" }}${if s.missing > 0 { " \u{b7} ${s.missing} ${if u.english { "missing files" } else { "fichiers manquants" }}" } else { "" }}"
+        let _ = p.text(0, left + 20.0 * k, 54.0 * k, 400.0 * k, info, FAINT)
+    }
+    // Bright effects would drown the controls without a strip behind them.
+    p.fill(Box4 { x: left + 8.0 * k, y: h - 60.0 * k, w: w - (LEFT_W + RIGHT_W + 16.0) * k, h: 54.0 * k }, 14.0 * k, if u.backdrop == 0 { 0xb018_1214 } else { 0xf018_1214 })
+    let play = Box4 { x: left + 18.0 * k, y: h - 50.0 * k, w: 36.0 * k, h: 36.0 * k }
+    let over = u.spot(play, .Play)
+    p.fill(play, 18.0 * k, if over { GOLD } else { INK })
+    if s.playing {
+        p.fill(Box4 { x: play.x + 12.0 * k, y: play.y + 11.0 * k, w: 4.0 * k, h: 14.0 * k }, k, PANEL)
+        p.fill(Box4 { x: play.x + 20.0 * k, y: play.y + 11.0 * k, w: 4.0 * k, h: 14.0 * k }, k, PANEL)
+    } else { p.arrow(play.x + 13.0 * k, play.y + 11.0 * k, 14.0 * k, PANEL) }
+    let t = u.track(k, w, h)
+    let _ = u.spot(Box4 { x: t.x - 6.0 * k, y: t.y - 6.0 * k, w: t.w + 12.0 * k, h: t.h + 12.0 * k }, .Scrub)
+    let bar = Box4 { x: t.x, y: t.y + 6.0 * k, w: t.w, h: 4.0 * k }
+    p.fill(bar, 2.0 * k, 0x40ff_ffff)
+    let at = if s.clip.length > 0.0 { s.time / s.length() } else { 0.0 }
+    p.fill(Box4 { w: bar.w * at, ..bar }, 2.0 * k, GOLD)
+    // Ticks where the animation starts its effects.
+    if s.motion >= 0 && s.clip.length > 0.0 { for c in s.motions[s.motion.to_u64()].cues { if !c.kill { let f = (c.from / s.clip.fps / s.length()).min(1.0); p.fill(Box4 { x: t.x + t.w * f - k, y: t.y - 1.0 * k, w: 2.0 * k, h: 5.0 * k }, 0.0, DIM) } } }
+    p.fill(Box4 { x: t.x + t.w * at - 6.0 * k, y: t.y + 2.0 * k, w: 12.0 * k, h: 12.0 * k }, 6.0 * k, INK)
+    let _ = p.text(0, t.x + t.w + 12.0 * k, t.y + 12.0 * k, 100.0 * k, "${time_text(s.time)} / ${time_text(s.length())}", DIM)
+    let y = h - 46.0 * k
+    // A swatch of the background; a click moves to the next one.
+    let dot = Box4 { x: t.x + t.w + 98.0 * k, y: y + 2.0 * k, w: 24.0 * k, h: 24.0 * k }
+    let hot = u.spot(Box4 { x: dot.x - 3.0 * k, y, w: 30.0 * k, h: 28.0 * k }, .Backdrop)
+    p.fill(dot, 12.0 * k, if hot { GOLD } else { INK })
+    p.fill(Box4 { x: dot.x + 2.0 * k, y: dot.y + 2.0 * k, w: 20.0 * k, h: 20.0 * k }, 10.0 * k, BACKDROPS[u.backdrop])
+    let x = t.x + t.w + 132.0 * k
+    x += u.button(mut p, x, y, "${speed_text(s.speed)}\u{d7}", .Speed, s.speed != 1.0)
+    x += u.button(mut p, x, y, if u.english { "Loop" } else { "Boucle" }, .Repeat, s.repeat)
+    x += u.button(mut p, x, y, if u.english { "Effects" } else { "Effets" }, .Effects, s.show_fx)
+    let _ = u.button(mut p, x, y, if u.english { "Reset view" } else { "Recentrer" }, .Reset, false)
+}
+fn speed_text(s: f32) -> str { if s == 0.25 { "0.25" } else if s == 0.5 { "0.5" } else if s == 1.5 { "1.5" } else if s == 2.0 { "2" } else { "1" } }
+
+/// The camera as the shaders want it, plus its axes for building billboards.
+pub fn Ui.camera(u: Ui, k: f32, w: f32, h: f32) -> (Vec<f32>, Eye) {
+    let (sy, cy) = std.f32.sin_cos(u.yaw)
+    let (sp, cp) = std.f32.sin_cos(u.pitch)
+    let front = v3(-sy * cp, -sp, -cy * cp)
+    let right = v3(0.0, 1.0, 0.0).cross(front).unit()
+    let up = front.cross(right)
+    let dist = u.dist + u.lean * 2.0
+    let e = u.look.add(v3(0.0, 0.0, u.lean)).minus(front.scale(dist))
+    let ky: f32 = 2.4
+    let kx = ky * h / w
+    let shift = (LEFT_W - RIGHT_W) * k / w
+    let far = dist * 4.0 + 6000.0
+    let near = (dist * 0.02).max(1.0)
+    let za = far / (far - near)
+    let zb = -near * za
+    let f: Vec<f32> = []
+    push4(mut f, v4(right.x * kx + front.x * shift, up.x * ky, front.x * za, front.x))
+    push4(mut f, v4(right.y * kx + front.y * shift, up.y * ky, front.y * za, front.y))
+    push4(mut f, v4(right.z * kx + front.z * shift, up.z * ky, front.z * za, front.z))
+    let d = front.dot(e)
+    push4(mut f, v4(-right.dot(e) * kx - d * shift, -up.dot(e) * ky, -d * za + zb, -d))
+    push4(mut f, v4(e.x, e.y, e.z, 1.0))
+    push4(mut f, v4(0.0, 0.0, za, zb))
+    (f, Eye { pos: e, right, up, front })
+}
+pub fn Ui.frame_model(mut u: Ui, s: Scene) {
+    if s.model is .Some(m) {
+        // Hidden parts can sit far away, so only what shows counts.
+        let lo = v3(1.0e9, 1.0e9, 1.0e9)
+        let hi = lo.scale(-1.0)
+        for p in m.parts { if p.count > 0 && s.shown(p) { lo = lo.least(p.lo); hi = hi.most(p.hi) } }
+        if hi.y < lo.y { return }
+        let c = lo.add(hi).scale(0.5 * s.size)
+        let size = hi.minus(lo).scale(s.size)
+        u.fit = v3(0.0, c.y, 0.0)
+        u.fit_dist = std.f32.clamp((size.y * 1.5).max(size.x * 0.9).max(size.z * 0.9) * 1.25, 60.0, 4000.0)
+        u.look = u.fit
+        u.dist = u.fit_dist
+    }
+}

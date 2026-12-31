@@ -1,0 +1,100 @@
+# Vitrine in detail
+
+A light, read-only Windows viewer for League of Legends champion skins: models, animations and effects.
+It reads the League install on this PC, ships none of Riot's art, and never writes to the game folder,
+touches the game process or exports files.
+
+Run `dist\Vitrine.exe`. If League isn't found: `Vitrine.exe --league "D:\Games\League of Legends"`.
+
+## Use
+
+- **Left:** champions and skins with their folder ids (`1` Annie, `1001` Goth Annie), chromas under the open skin. Just type to search a name or an id; Enter loads the first match.
+- **Right:** Animations (a dot means it carries effects), Effects (click to play one alone, again to stop), Parts, Forms (ult, buffs and skin upgrades), and Models (pets, summons, other forms).
+- **View:** drag to turn, right-drag to move, wheel to zoom. Space plays or pauses, up and down change skin, Esc clears the search.
+- **Background:** the round swatch next to the time goes through dark, green screen, blue screen, white and grey. The floor grid hides on flat colours.
+- **EN / FR** switches the names. French needs the French client files.
+
+## Figures
+
+i5-9600K, RTX 4060, 2560x1440 at 240 Hz, patch 16.24, 31 December 2026:
+
+| | |
+|---|---|
+| Exe | one file, about 0.94 MB, no runtime to install |
+| Process start to first frame | 0.24 to 0.38 s |
+| Idle, paused or minimised | 0.00% CPU, nothing is drawn |
+| Playing | 2% to 6% of one core |
+| Memory | 44 to 57 MB working set, 114 to 145 MB private, mostly the graphics driver |
+
+Drawing is capped at about 60 frames a second on any display.
+
+## What was checked
+
+`--check` loads everything without a window. On patch 16.24:
+
+- 9,328 of 9,328 skins and chromas load.
+- With `--deep 1`: 20,401 model loads including extra bodies, 34,919 animations, 197,481 effects, 12,653 form switches and 225,553 attack and spell animations run without an error, and all 20,655 special materials use the game's own shader. 208,217 of those attacks and spells (92%) launch extra effects; the rest have none that match by record or name. Two animations are empty in the game's own files (Bard `RunIn`, one on ViktorSingularity), and 11116 (Master Yi) names two files the viewer can't find.
+
+That proves files load and effects run, not that each one looks right. About 130 skins and effects were checked by eye, without a side-by-side against the game.
+
+## Forms
+
+In game, many auras, body parts, textures and colours depend on a condition: the ult is active, a buff has stacks, an upgrade is chosen, an animation plays. Vitrine reads those conditions and lists each buff and upgrade a skin reacts to. An ability's form also switches on by itself while one of its animations plays. Conditions about a real match (enemies, grass, damage taken) count as false.
+
+## Spells
+
+The game starts most of a spell's effects from its spell code, not from the animation. Vitrine puts them back when you play an attack or spell animation:
+
+- The champion's spell records name the missile and hit effect, the cast time, speed and hand it leaves from.
+- The other layers (cast, ground marker, beam, impact, area) are matched by name, such as `Ezreal_Base_R_cas`, one of each kind. That includes what a spell leaves standing, such as Syndra's sphere (`_idle`), and effects without a telling word, such as Mundo's `W_2`.
+- Missiles fly along their own axis. One that has a ground marker, a fixed flight time and no hand to leave from drops from the sky; that rule is a guess.
+- The timeline runs on until the last effect ends, with the skin back in its idle pose, and the camera moves ahead to keep it in view.
+
+Layers that coat the target's body are left out, since there is no target. The Effects button turns all of it off.
+
+## Shading
+
+Special skin materials are drawn by the game's own compiled shaders, read from the install at run time. A material names its shader and switches, those pick one of thousands of prebuilt variants, and the compiled code still names its inputs, so textures and values go where the game puts them. Nothing of Riot's is copied into Vitrine. If a shader can't be loaded, a built-in imitation takes its place.
+
+Ordinary parts use the same formula as the game's own skin shader, including the reflection image, gloss map, glow map and rim light a skin can carry. Metal and other shiny materials reflect the probe image that Summoner's Rift itself uses, and the sun comes from the map's own settings. Parts are drawn in the order the skin asks for, with each material's culling and depth rules.
+
+Particles use Vitrine's own shaders, with the dissolve, edge glow, reflection and soft-edge formulas the game uses.
+
+## Doesn't match the game
+
+- **Light and glow strength are estimated.** The sun's direction and the reflections are the map's own, but the ambient light is a fixed bright spot (the map's light grid wasn't found) and how strongly the glow spreads is a judgement by eye.
+- **No target:** beams between two bones are drawn between them. Everything aimed at an enemy goes to a spot up to 550 units ahead, because nothing is being hit. A missile picked from the effect list stays in place.
+- **Spells are staged, not simulated:** see below. Some champions name their effects unusually, so a spell can miss a layer or show one from another variant; every effect is still in the list.
+- **Unknown meaning:** `miscRenderFlags` (on 43% of emitters) is ignored; nobody has documented it and its effect isn't clear from the data. `uvMode` 1 is read as "pinned to the screen" and 2 as "fixed outline, moving picture", from usage and the game's shaders; 3 and 4 are rare and ignored.
+- **Estimated:** the unit of particle spin curves (radians per second), scroll direction on tiled beams, blend modes 0, 2, 3 and 5, stencil modes, colour lookups, emission by speed, noise and orbit fields, and which effects show at rest.
+- **Left out:** following terrain, scaling to the size of a target, spectator rules, texture transitions, ground projection fading, colour along beams.
+- **Animations:** single clips only. Blends, sequences and random picks made by the game aren't. Some names are file names or, for new clips, a hash such as `0x5e9b0000`.
+- No sound.
+
+## Build
+
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.28, Clang 16+ with `lld-link`, the MSVC build tools and a Windows SDK.
+
+```powershell
+.\build.ps1
+```
+
+It looks for the toolchain in `%USERPROFILE%\.blood` (`toolchain\bin`, `llvm\bin`), or uses `PATH`. Blood is pre-alpha, so a newer version may refuse this code. The exe needs a CPU with AVX2.
+
+| Path | Contents |
+|---|---|
+| `src/data.blood` | Archives and property files |
+| `src/model.blood` | Meshes, skeletons, textures, animations |
+| `src/real.blood` | Loading and running the game's shaders |
+| `src/material.blood` | Material inputs, and the fallback imitation |
+| `src/mood.blood` | Forms: conditions, auras, upgrades |
+| `src/fx.blood` | Particle engine |
+| `src/scene.blood` | Loading a skin, playback, drawing |
+| `src/ui.blood`, `src/main.blood` | Interface, input, command line |
+| `native/` | Window and Direct3D 11 layer in C, shaders, name list |
+| `tools/` | Python scripts behind `names.zst` (clip names, from CommunityDragon's public hash lists, which state no licence) |
+| `tools/icon.ps1` | Draws the icon |
+
+Other options: `--skin ID`, `--body NAME`, `--anim NAME`, `--fx NAME`, `--time S`, `--shot FILE.bmp`, `--check FILE`, `--bench FILE`.
+
+The file readers were written for this project; no parser code was copied. Vitrine isn't endorsed by Riot Games.

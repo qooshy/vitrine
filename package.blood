@@ -1,0 +1,16 @@
+/// Vitrine: a light, read-only viewer for League of Legends champion skins.
+Package {
+    name: "vitrine"
+    version: "0.1.0"
+    entry: "vitrine.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["vt_*"]
+        windows: Link {
+            c_sources: ["native/win.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-O2", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-DCOBJMACROS"]
+            libs: ["d3d11", "dxgi", "dxguid", "dwmapi", "user32", "gdi32", "ole32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    } }
+}

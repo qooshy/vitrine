@@ -1,0 +1,359 @@
+namespace vitrine
+
+// Runs the game's own compiled skin shaders, read from the player's install at run time.
+// Each shader ships in thousands of variants; the material's switches name the one to use, and the
+// compiled code still carries the names of its inputs, which is how values find their place.
+
+/// A named input: a texture, sampler or constant block and the slot it sits in.
+pub struct Input { name: str, slot: u32, kind: u32, dim: u32 }
+pub struct Var { name: str, at: u32, size: u32 }
+pub struct Block { name: str, slot: u32, size: u32, vars: Vec<Var> }
+pub struct Stage { id: u32, inputs: Vec<Input>, blocks: Vec<Block> }
+
+/// A shader pair ready to draw one material.
+pub struct Real {
+    vs: u32
+    ps: u32
+    /// Draw list: constant blocks, textures and samplers, in the layout `vt_real` reads.
+    binds: Vec<u32>
+    data: Vec<f32>
+    /// Places in `data` that change every frame, and what goes there.
+    live: Vec<(u32, u32)>
+    /// How to draw it, in the bits `rules` reads.
+    flags: u32
+    /// Further passes over the same part.
+    more: Vec<Real>
+}
+
+struct Toc { path: str, base: Vec<(str, str)>, count: u64, at: u64, d: Vec<u8> }
+pub struct Shaders {
+    wad: Option<Wad>
+    defs: Props
+    ready: bool
+    tocs: Vec<Toc>
+    stages: Vec<Stage>
+    known: Map<u64, i32>
+    bundle: Vec<u8>
+    bundle_name: u64
+    failed: str
+}
+pub fn Shaders.new() -> Shaders { Shaders { wad: .None, defs: Props.new(), ready: false, tocs: [], stages: [], known: Map.new(), bundle: [], bundle_name: 0, failed: "" } }
+
+fn Shaders.open(mut x: Shaders, root: str) needs { Win } {
+    if x.ready { return }
+    x.ready = true
+    let w = Wad.open("$root/Game/DATA/FINAL/ShaderCache.dx11.wad.client") catch { Bad { .. } => return }
+    let s = Wad.open("$root/Game/DATA/FINAL/Shaders/Shaders.wad.client") catch { Bad { .. } => return }
+    let d = s.read(path_hash("data/shaders/shaders.bin")) catch { Bad { .. } => return }
+    let _ = x.defs.add(move d)
+    x.wad = .Some(move w)
+}
+
+fn counted(d: [u8], mut at: u64) -> str {
+    let n = u32_at(d, at).to_u64()
+    let s = if at + 4 + n <= d.len() { std.text.from_utf8_lossy(d[at + 4..at + 4 + n]) } else { "" }
+    at += 4 + n
+    s
+}
+
+/// The variant table of one shader file.
+fn Shaders.toc(mut x: Shaders, path: str) -> i64 needs { Win } {
+    for i in 0..x.tocs.len() { if x.tocs[i].path == path { return i.to_i64() } }
+    let .Some(w) = x.wad else { return -1 }
+    let d = w.read(path_hash(path)) catch { Bad { .. } => return -1 }
+    let at: u64 = 0
+    if counted(d, mut at) != "TOC3.0" { return -1 }
+    let n = u32_at(d, at).to_u64()
+    let nb = u32_at(d, at + 4)
+    at += 16
+    let _ = counted(d, mut at)
+    let base: Vec<(str, str)> = []
+    for _i in 0..nb { let k = counted(d, mut at); let v = counted(d, mut at); base.push((move k, move v)) }
+    let _ = counted(d, mut at)
+    if at + n * 12 > d.len() { return -1 }
+    x.tocs.push(Toc { path: path.clone(), base: move base, count: n, at, d: move d })
+    x.tocs.len().to_i64() - 1
+}
+
+/// Reads the compiled shader for a set of switches and puts it on the GPU. -1 when there is none.
+fn Shaders.stage(mut x: Shaders, path: str, defines: Vec<(str, str)>, pixel: bool) -> i32 needs { Win } {
+    let ti = x.toc(path)
+    if ti < 0 { return -1 }
+    let t = x.tocs[ti.to_u64()]
+    // Keep the switches this file knows, add the features it was built with, and leave fog of war and shadows out.
+    let use_it: Vec<(str, str)> = []
+    for b in t.base { for d in defines { if d.0 == b.0 && d.1 == b.1 { use_it.push((b.0.clone(), b.1.clone())) } } }
+    for b in t.base { if b.1 == "1" && (b.0.starts_with("FEATURE_") || b.0 == "DISABLE_FOW" || b.0 == "DISABLE_SHADOWS") { let had = false; for u in use_it { if u.0 == b.0 { had = true } }; if !had { use_it.push((b.0.clone(), "1")) } } }
+    use_it.sort_by { a, b => a.0.cmp(b.0) }
+    let all = ""
+    for u in use_it { all.push("${u.0}=${u.1}") }
+    let h = std.hash.xxh64(all, 0)
+    let k = h ^ path_hash(path)
+    if x.known.lookup(k) is .Some(i) { return i }
+    let id: i64 = -1
+    for i in 0..t.count { if u64_at(t.d, t.at + i * 8) == h { id = u32_at(t.d, t.at + t.count * 8 + i * 4).to_i64(); break } }
+    let made: i32 = -1
+    if id >= 0 {
+        let name = path_hash("${path}_${id / 100 * 100}")
+        if x.bundle_name != name {
+            x.bundle = []
+            x.bundle_name = 0
+            if x.wad is .Some(w) { x.bundle = w.read(name) catch { Bad { .. } => [] }; x.bundle_name = name }
+        }
+        let at: u64 = 0
+        for _i in 0..(id % 100).to_u64() { at += 4 + u32_at(x.bundle, at).to_u64() }
+        at += 4
+        let size = u32_at(x.bundle, at + 24).to_u64()
+        if u32_at(x.bundle, at) == 0x4342_5844 && at + size <= x.bundle.len() {
+            let code: [u8] = x.bundle[at..at + size]
+            let s = read_stage(code)
+            s.id = Win.shader(if pixel { 1 } else { 0 }, code)
+            if s.id != 0 { made = x.stages.len().to_i32(); x.stages.push(move s) }
+        }
+    }
+    if made < 0 { x.failed = "$all id $id" }
+    x.known.insert(k, made)
+    made
+}
+
+/// The names of a compiled shader's inputs, from its description chunk.
+fn read_stage(d: [u8]) -> Stage {
+    let s = Stage { id: 0, inputs: [], blocks: [] }
+    for i in 0..u32_at(d, 28).to_u64() {
+        let c = u32_at(d, 32 + i * 4).to_u64()
+        if u32_at(d, c) != 0x4645_4452 { continue }
+        let r = c + 8
+        let nc = u32_at(d, r).to_u64()
+        let co = r + u32_at(d, r + 4).to_u64()
+        let ni = u32_at(d, r + 8).to_u64()
+        let io = r + u32_at(d, r + 12).to_u64()
+        let step: u64 = if u32_at(d, r + 28) == 0x3131_4452 { 40 } else { 24 }
+        for k in 0..ni {
+            let p = io + k * 32
+            s.inputs.push(Input { name: fixed_text(d, r + u32_at(d, p).to_u64(), 96), kind: u32_at(d, p + 4), dim: u32_at(d, p + 12), slot: u32_at(d, p + 20) })
+        }
+        for k in 0..nc {
+            let p = co + k * 24
+            let name = fixed_text(d, r + u32_at(d, p).to_u64(), 96)
+            let slot: i64 = -1
+            for q in s.inputs { if q.name == name && q.kind == 0 { slot = q.slot.to_i64() } }
+            if slot < 0 { continue }
+            let vars: Vec<Var> = []
+            let vo = r + u32_at(d, p + 8).to_u64()
+            for v in 0..u32_at(d, p + 4).to_u64() {
+                let q = vo + v * step
+                if u32_at(d, q + 12) & 2 != 0 { vars.push(Var { name: fixed_text(d, r + u32_at(d, q).to_u64(), 96), at: u32_at(d, q + 4) / 4, size: u32_at(d, q + 8) / 4 }) }
+            }
+            s.blocks.push(Block { name: move name, slot: slot.to_u32(), size: (u32_at(d, p + 12) + 15) / 16, vars: move vars })
+        }
+    }
+    s
+}
+
+/// The lowercase name without its last `cut` letters.
+fn stem(name: str, cut: u64) -> str { let s = name[0..name.len() - cut].clone(); std.text.ascii_lower_str(s) }
+
+// What a live constant holds.
+const LIVE_TIME: u32 = 1
+const LIVE_EYE: u32 = 2
+const LIVE_PROJ: u32 = 3
+const LIVE_FRONT: u32 = 4
+const LIVE_UP: u32 = 5
+
+/// Built-in textures for inputs only the running game could fill.
+fn stand_in(name: str, dim: u32) -> u32 {
+    // Numbers above 0xfff0 are the native layer's own images: clear, white, grey cube, cube array, light grid.
+    if dim == 9 { return 0xfff2 }
+    if dim == 10 { return 0xfff3 }
+    if dim == 5 { return 0xfff4 }
+    if name.contains("REMAP") || name.contains("Transition") || name.contains("Depth") { return 0xfff0 }
+    0xfff1
+}
+
+/// Prepares the game's shader for a material, or nothing when its files are missing.
+pub fn Scene.read_real(mut s: Scene, link: u32, base: u64, m: Inputs) -> Option<Real> needs { Win } {
+    s.shaders.open(s.root)
+    if s.shaders.defs.files.len() == 0 { return .None }
+    // The definitions are lent out for the call, which saves copying 700 KB for every material.
+    let q = std.mem.take(mut s.shaders.defs.files[0])
+    let extra: Vec<Real> = []
+    let first = s.build_real(link, 0, m, q)
+    let at: u64 = 1
+    while at < 4 { match move s.build_real(link, at, m, q) { .Some(x) => extra.push(move x), .None => break }; at += 1 }
+    let r: Option<Real> = .None
+    match move first { .Some(x) => { let z = move x; z.more = move extra; r = .Some(move z) }, .None => () }
+    s.shaders.defs.files[0] = move q
+    r
+}
+fn Scene.build_real(mut s: Scene, link: u32, nth: u64, m: Inputs, q: [u8]) -> Option<Real> needs { Win } {
+    let .Some(o) = s.props.find(link) else { return .None }
+    let d = s.props.files[o.file.to_u64()].clone()
+    let tech = items(d, material_field(d, o.at, "techniques"))
+    if tech.len() == 0 { return .None }
+    let passes = items(d, get(d, sub(d, tech[0]), "passes"))
+    if passes.len() <= nth { return .None }
+    let pass = sub(d, passes[nth])
+    let .Some(so) = s.shaders.defs.find(hash32(d, get(d, pass, "shader"))) else { return .None }
+    let path = std.text.ascii_lower_str(text(q, get(q, so.at, "objectPath")))
+    if path.len() == 0 { return .None }
+    // Switches: the shader's defaults, then the material's, then its macros.
+    let defines: Vec<(str, str)> = []
+    for x in items(q, get(q, so.at, "staticSwitches")) {
+        let w = sub(q, x)
+        let n = text(q, get(q, w, "name"))
+        let on = m.is_on(std.text.ascii_lower_str(n), flag(q, w, "onByDefault"))
+        defines.push((move n, if on { "1" } else { "0" }))
+    }
+    for p in pairs(d, material_field(d, o.at, "shaderMacros")) { defines.push((text(d, p.0), text(d, p.1))) }
+    for p in pairs(d, get(d, pass, "shaderMacros")) { defines.push((text(d, p.0), text(d, p.1))) }
+    let vi = s.shaders.stage("assets/shaders/generated/$path.vs-dx11", defines, false)
+    let pi = s.shaders.stage("assets/shaders/generated/$path.ps-dx11", defines, true)
+    if vi < 0 || pi < 0 { return .None }
+    // Values: the shader's defaults, overridden by the material's.
+    let values: Vec<(str, V4)> = []
+    for x in items(q, get(q, so.at, "parameters")) {
+        let w = sub(q, x)
+        let whole = get_vec(q, w, "data", v4(0.0, 0.0, 0.0, 0.0))
+        values.push((std.text.ascii_lower_str(text(q, get(q, w, "name"))), whole))
+        for y in items(q, get(q, w, "logicalParameters")) {
+            let l = sub(q, y)
+            // Several small values can share one row; the mask says which parts are this one's.
+            let mask = get_num(q, l, "fields", 15.0).to_u32()
+            let row = [whole.x, whole.y, whole.z, whole.w]
+            let got: Vec<f32> = []
+            for b in 0..4u64 { if mask >> b.to_u32() & 1 != 0 { got.push(row[b]) } }
+            while got.len() < 4 { got.push(0.0) }
+            values.push((std.text.ascii_lower_str(text(q, get(q, l, "name"))), v4(got[0], got[1], got[2], got[3])))
+        }
+    }
+    let mask = get_num(d, pass, "writeMask", 31.0).to_u32()
+    let flags: u32 = (mask & 15) << 8
+    if get_num(d, pass, "dstColorBlendFactor", 7.0) == 1.0 { flags |= 1 }
+    if get_num(d, pass, "cullEnable", 1.0) != 0.0 { flags |= 2 }
+    // Hulls that outline a part show their inside only.
+    if get_num(d, pass, "windingToCull", 1.0) == 0.0 { flags |= 4 }
+    if get_num(d, pass, "PolygonDepthBiasEnable", 0.0) != 0.0 && get_num(d, pass, "depthOffsetBias", 0.0) != 0.0 { flags |= 8 }
+    if mask & 16 == 0 { flags |= 16 }
+    if get_num(d, pass, "depthEnable", 1.0) == 0.0 { flags |= 32 }
+    let r = Real { vs: s.shaders.stages[vi.to_u64()].id, ps: s.shaders.stages[pi.to_u64()].id, binds: [], data: [], live: [], flags, more: [] }
+    let glow = s.self_light
+    let sun = v3(-0.25, 0.75, -0.05).unit()
+    let blocks: Vec<u32> = []
+    let images: Vec<u32> = []
+    let samplers: Vec<u32> = []
+    for side in 0..2u32 {
+        let st = s.shaders.stages[(if side == 0 { vi } else { pi }).to_u64()].clone()
+        for b in st.blocks {
+            if b.name == "BonesCB" { blocks.push(side << 8 | b.slot); blocks.push(0xffff_ffff); blocks.push(0); continue }
+            let at = r.data.len().to_u32()
+            for _i in 0..b.size.to_u64() * 4 { r.data.push(0.0) }
+            blocks.push(side << 8 | b.slot)
+            blocks.push(at)
+            blocks.push(b.size)
+            for v in b.vars {
+                let p = (at + v.at).to_u64()
+                let low = std.text.ascii_lower_str(v.name)
+                if b.name == "$$Globals" {
+                    let c = v4(0.0, 0.0, 0.0, 0.0)
+                    for x in values { if x.0 == low { c = x.1 } }
+                    c = m.value([low.clone()], c)
+                    let row = [c.x, c.y, c.z, c.w]
+                    for i in 0..std.num.min(v.size, 4).to_u64() { r.data[p + i] = row[i] }
+                    continue
+                }
+                match v.name {
+                    "TIME" => r.live.push((p.to_u32(), LIVE_TIME))
+                    "vCamera" => r.live.push((p.to_u32(), LIVE_EYE))
+                    "mProj" | "VIEW_PROJECTION_MATRIX" => r.live.push((p.to_u32(), LIVE_PROJ))
+                    "mCameraForward" => r.live.push((p.to_u32(), LIVE_FRONT))
+                    "mCameraUp" => r.live.push((p.to_u32(), LIVE_UP))
+                    "mWorld" | "mWorldInv" => { for i in 0..4u64 { r.data[p + i * 5] = 1.0 } }
+                    "PARTICLE_COLOR_FACTOR" => { for i in 0..4u64 { r.data[p + i] = 1.0 } }
+                    "kGrassFade" => { for i in 0..4u64 { r.data[p + i] = 1.0 } }
+                    // Light arriving from +x, -x, +y, -y, +z and -z, like a sunny spot on the map.
+                    "LIGHTGRID_COLORS" => { for i in 0..6u64 { let l = AMBIENT[i]; r.data[p + i * 4] = l; r.data[p + i * 4 + 1] = l; r.data[p + i * 4 + 2] = l } }
+                    "LIGHTGRID_SCALE" => { r.data[p] = 1.0; r.data[p + 1] = 1.0 }
+                    "SELF_ILLUMINATION" => { for i in 0..3u64 { r.data[p + i] = glow } }
+                    "SUN_LIGHT_DIRECTION" => { r.data[p] = sun.x; r.data[p + 1] = sun.y; r.data[p + 2] = sun.z }
+                    "SUN_LIGHT_COLOR" => { for i in 0..3u64 { r.data[p + i] = 1.0 } }
+                    "HDR_ENV_DIFFUSE_SCALE" => { for i in 0..v.size.to_u64() { r.data[p + i] = 1.0 } }
+                    _ => ()
+                }
+            }
+        }
+        for i in st.inputs {
+            if i.kind == 2 {
+                let id = stand_in(i.name, i.dim)
+                if i.dim == 9 || i.dim == 10 { s.probe() }
+                if i.name.ends_with("__TX") {
+                    let low = stem(i.name, 4)
+                    let h = m.image([low.clone()])
+                    if h == 0 { for x in items(q, get(q, so.at, "textures")) { let w = sub(q, x); if std.text.ascii_lower_str(text(q, get(q, w, "name"))) == low { h = file_ref(q, get(q, w, "defaultTexturePath")) } } }
+                    let t = s.image(h)
+                    if t != 0 { id = t }
+                }
+                images.push(side << 8 | i.slot)
+                images.push(id)
+            }
+            // Brightness of the surroundings, which reflective materials multiply by.
+            if i.kind == 7 && i.name.contains("CUBEMAP_SCALES") { images.push(side << 8 | i.slot); images.push(0xfff5) }
+            if i.kind == 3 {
+                // 0 repeat, 1 clamp, 2 mirror, 3 border; plus 4 for no mipmaps.
+                let mode: u32 = if i.name.contains("Clamp") { 1 } else { 0 }
+                if i.name.contains("No_Mip") { mode += 4 }
+                if i.name.ends_with("__SMP") {
+                    let low = stem(i.name, 5)
+                    for x in items(q, get(q, so.at, "textures")) { let w = sub(q, x); if std.text.ascii_lower_str(text(q, get(q, w, "name"))) == low { let n = text(q, get(q, w, "samplerName")); if n.contains("Clamp") { mode = 1 }; if n.contains("No_Mip") { mode += 4 } } }
+                    for x in items(d, material_field(d, o.at, "samplerValues")) { let w = sub(d, x); if std.text.ascii_lower_str(text(d, get(d, w, "TextureName"))) == low { let u = get_num(d, w, "addressU", 0.0).to_u32() & 3; let v = get_num(d, w, "addressV", 0.0).to_u32() & 3; mode = mode & 4 | u | v << 3 } } else { () }
+                }
+                samplers.push(side << 8 | i.slot)
+                samplers.push(mode)
+            }
+        }
+    }
+    r.binds.push((blocks.len() / 3).to_u32())
+    for b in blocks { r.binds.push(b) }
+    r.binds.push((images.len() / 2).to_u32())
+    for b in images { r.binds.push(b) }
+    r.binds.push((samplers.len() / 2).to_u32())
+    for b in samplers { r.binds.push(b) }
+    .Some(move r)
+}
+pub const AMBIENT: [f32; 6] = [0.78, 0.74, 0.95, 0.5, 0.7, 0.85]
+
+/// Whether the shader changes with time.
+pub fn Real.moving(r: Real) -> bool { for l in r.live { if l.1 == LIVE_TIME { return true } }; false }
+
+/// Draws one part with the game's shader.
+pub fn Real.draw(r: Real, m: Model, p: Part, t: f32, eye: Eye, view: [f32], mut c: Vec<f32>) needs { Win } {
+    c.clear()
+    for x in r.data { c.push(x) }
+    for l in r.live {
+        let at = l.0.to_u64()
+        if l.1 == LIVE_TIME { c[at] = t; continue }
+        if l.1 == LIVE_PROJ { for i in 0..4u64 { for j in 0..4u64 { c[at + i * 4 + j] = view[j * 4 + i] } }; continue }
+        let v = if l.1 == LIVE_EYE { eye.pos } else if l.1 == LIVE_FRONT { eye.front } else { eye.up }
+        c[at] = v.x
+        c[at + 1] = v.y
+        c[at + 2] = v.z
+    }
+    let a: Vec<u32> = [r.vs, r.ps, m.vb, m.stride, m.ib, p.first, p.count, p.base, r.flags]
+    for b in r.binds { a.push(b) }
+    Win.real(a, c)
+    for x in r.more { x.draw(m, p, t, eye, view, mut c) }
+}
+
+/// For the check: the shader a material asks for, and whether each half of it was found.
+pub fn Scene.why_not(mut s: Scene, link: u32) -> str needs { Win } {
+    let .Some(o) = s.props.find(link) else { return "no material" }
+    let d = s.props.files[o.file.to_u64()].clone()
+    let tech = items(d, material_field(d, o.at, "techniques"))
+    if tech.len() == 0 { return "no technique" }
+    let passes = items(d, get(d, sub(d, tech[0]), "passes"))
+    if passes.len() == 0 { return "no pass" }
+    let h = hash32(d, get(d, sub(d, passes[0]), "shader"))
+    let .Some(so) = s.shaders.defs.find(h) else { return "no definition ${hex(h.to_u64(), 8)}" }
+    let q = s.shaders.defs.files[0].clone()
+    let p = std.text.ascii_lower_str(text(q, get(q, so.at, "objectPath")))
+    "$p vs table ${s.shaders.toc("assets/shaders/generated/$p.vs-dx11")} ps table ${s.shaders.toc("assets/shaders/generated/$p.ps-dx11")} failed ${s.shaders.failed}"
+}

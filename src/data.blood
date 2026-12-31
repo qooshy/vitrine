@@ -1,0 +1,273 @@
+namespace vitrine
+
+/// Why a file could not be used.
+pub struct Bad {
+    why: str
+}
+
+// Out-of-range reads give 0, so a damaged or unknown file can't stop the program.
+pub fn u8_at(d: [u8], at: u64) -> u8 { if at < d.len() { d[at] } else { 0 } }
+pub fn u16_at(d: [u8], at: u64) -> u16 { if at + 2 <= d.len() { std.bytes.load_u16_le(d, at) } else { 0 } }
+pub fn u32_at(d: [u8], at: u64) -> u32 { if at + 4 <= d.len() { std.bytes.load_u32_le(d, at) } else { 0 } }
+pub fn u64_at(d: [u8], at: u64) -> u64 { if at + 8 <= d.len() { std.bytes.load_u64_le(d, at) } else { 0 } }
+pub fn i32_at(d: [u8], at: u64) -> i32 { u32_at(d, at).to_i32() }
+pub fn f32_at(d: [u8], at: u64) -> f32 { std.f32.from_bits(u32_at(d, at)) }
+
+/// FNV-1a over lowercase text: how property files name fields, classes and objects.
+pub fn key(s: str) -> u32 { std.hash.fnv1a32(std.text.ascii_lower_str(s)) }
+
+/// XXH64 over a lowercase path: how archives name files.
+pub fn path_hash(s: str) -> u64 { std.hash.xxh64(std.text.ascii_lower_str(s), 0) }
+
+pub fn hex(x: u64, width: u64) -> str {
+    let s = ""
+    s.push_hex_u64(x, width)
+    s
+}
+
+const ZSTD_MAGIC: u32 = 0xfd2f_b528
+
+/// A League archive. Only its table of contents stays in memory; the file is opened per read.
+pub struct Wad {
+    path: str
+    toc: Vec<u8>
+    count: u64
+}
+
+pub fn Wad.open(path: str) -> Wad needs { Win } fails { Bad } {
+    let size = Win.open(path)
+    if size < 272 { fail Bad { why: "Can't open $path" } }
+    defer Win.close()
+    let head = Vec.zeroed_u8(272)
+    let _ = Win.read(0, mut head)
+    if u8_at(head, 0) != 'R' || u8_at(head, 1) != 'W' || u8_at(head, 2) != 3 { fail Bad { why: "Unknown archive version in $path" } }
+    let count = u32_at(head, 268).to_u64()
+    if count * 32 + 272 > size.to_u64() { fail Bad { why: "Damaged archive $path" } }
+    let toc = Vec.zeroed_u8(count * 32)
+    let _ = Win.read(272, mut toc)
+    Wad { path: path.clone(), toc: move toc, count }
+}
+
+/// The table is sorted by path hash, so a lookup is a binary search over the raw bytes.
+pub fn Wad.find(w: Wad, hash: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = w.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let h = u64_at(w.toc, mid * 32)
+        if h == hash { return .Some(mid * 32) }
+        if h < hash { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn Wad.read(w: Wad, hash: u64) -> Vec<u8> needs { Win } fails { Bad } {
+    let .Some(at) = w.find(hash) else { fail Bad { why: "Missing file ${hex(hash, 16)}" } }
+    let off = u32_at(w.toc, at + 8).to_u64()
+    let packed = u32_at(w.toc, at + 12).to_u64()
+    let size = u32_at(w.toc, at + 16).to_u64()
+    let kind = u8_at(w.toc, at + 20) & 15
+    let src = Vec.zeroed_u8(packed)
+    let _ = Win.open(w.path)
+    let got = Win.read(off, mut src)
+    Win.close()
+    if got != packed.to_i64() { fail Bad { why: "Can't read ${w.path}" } }
+    if kind == 0 { return src }
+    if kind != 3 && kind != 4 { fail Bad { why: "Unknown compression $kind" } }
+    let out = Vec.with_capacity_u8(size)
+    // Kind 4 is a chain of frames, sometimes with a stored prefix.
+    let p: u64 = 0
+    while p < packed && out.len() < size {
+        if u32_at(src, p) == ZSTD_MAGIC {
+            let n = std.compress.zstd.scan_frame(src[p..]) catch { _ => fail Bad { why: "Damaged data in ${w.path}" } }
+            let _ = std.compress.zstd.decompress_into(src[p..p + n.1], size, mut out) catch { _ => fail Bad { why: "Damaged data in ${w.path}" } }
+            p += n.1
+        } else {
+            let e = p + 1
+            while e < packed && u32_at(src, e) != ZSTD_MAGIC { e += 1 }
+            if e + 4 > packed { e = packed }
+            out.push_bytes(src[p..e])
+            p = e
+        }
+    }
+    out
+}
+
+/// A value inside a property file: its type tag and where its bytes start. Tag 255 means absent.
+@derive(Copy)
+pub struct Val {
+    ty: u8
+    at: u64
+}
+
+const NONE: Val = Val { ty: 255, at: 0 }
+
+/// Where the bytes of a value of type `ty` starting at `at` end.
+fn skip(d: [u8], ty: u8, at: u64) -> u64 {
+    match ty {
+        0 => at
+        1 | 2 | 3 | 0x87 => at + 1
+        4 | 5 => at + 2
+        6 | 7 | 10 | 15 | 17 | 0x84 => at + 4
+        8 | 9 | 11 | 18 => at + 8
+        12 => at + 12
+        13 => at + 16
+        14 => at + 64
+        16 => at + 2 + u16_at(d, at).to_u64()
+        0x80 | 0x81 => at + 5 + u32_at(d, at + 1).to_u64()
+        0x82 | 0x83 => if u32_at(d, at) == 0 { at + 4 } else { at + 8 + u32_at(d, at + 4).to_u64() }
+        0x85 => {
+            let p = at + 2
+            for _i in 0..u8_at(d, at + 1).to_u64() { p = skip(d, u8_at(d, at), p) }
+            p
+        }
+        0x86 => at + 6 + u32_at(d, at + 2).to_u64()
+        _ => d.len()
+    }
+}
+
+/// Finds a field of the struct whose field count sits at `st`.
+pub fn field(d: [u8], st: u64, k: u32) -> Val { find_field(d, st, k, 4) }
+
+const NAME_KEY: u32 = 0x8d39_bde6
+
+/// Materials store their own `name` hash in 8 bytes while tagging it as a 4-byte one.
+pub fn material_field(d: [u8], st: u64, name: str) -> Val { find_field(d, st, key(name), 8) }
+
+fn find_field(d: [u8], st: u64, k: u32, name_size: u64) -> Val {
+    let p = st + 2
+    if st == 0 { return NONE }
+    for _i in 0..u16_at(d, st).to_u64() {
+        if p + 5 > d.len() { break }
+        let ty = u8_at(d, p + 4)
+        if u32_at(d, p) == k { return Val { ty, at: p + 5 } }
+        p = if ty == 17 && u32_at(d, p) == NAME_KEY { p + 5 + name_size } else { skip(d, ty, p + 5) }
+    }
+    NONE
+}
+
+pub fn get(d: [u8], st: u64, name: str) -> Val { field(d, st, key(name)) }
+
+/// The struct behind an embedded or pointer value, 0 when absent.
+pub fn sub(d: [u8], v: Val) -> u64 {
+    if (v.ty == 0x82 || v.ty == 0x83) && u32_at(d, v.at) != 0 { v.at + 8 } else { 0 }
+}
+pub fn sub_class(d: [u8], v: Val) -> u32 { if v.ty == 0x82 || v.ty == 0x83 { u32_at(d, v.at) } else { 0 } }
+pub fn get_sub(d: [u8], st: u64, name: str) -> u64 { sub(d, get(d, st, name)) }
+
+/// Elements of a list or option.
+pub fn items(d: [u8], v: Val) -> Vec<Val> {
+    let out: Vec<Val> = []
+    let ty = u8_at(d, v.at)
+    let n: u64 = 0
+    let p = v.at
+    if v.ty == 0x80 || v.ty == 0x81 { n = u32_at(d, v.at + 5).to_u64(); p = v.at + 9 }
+    if v.ty == 0x85 { n = u8_at(d, v.at + 1).to_u64(); p = v.at + 2 }
+    for _i in 0..n {
+        if p >= d.len() { break }
+        out.push(Val { ty, at: p })
+        p = skip(d, ty, p)
+    }
+    out
+}
+
+/// Key and value pairs of a map.
+pub fn pairs(d: [u8], v: Val) -> Vec<(Val, Val)> {
+    let out: Vec<(Val, Val)> = []
+    if v.ty != 0x86 { return out }
+    let kt = u8_at(d, v.at)
+    let vt = u8_at(d, v.at + 1)
+    let p = v.at + 10
+    for _i in 0..u32_at(d, v.at + 6).to_u64() {
+        if p >= d.len() { break }
+        let q = skip(d, kt, p)
+        out.push((Val { ty: kt, at: p }, Val { ty: vt, at: q }))
+        p = skip(d, vt, q)
+    }
+    out
+}
+
+pub fn text(d: [u8], v: Val) -> str {
+    if v.ty != 16 { return "" }
+    let n = u16_at(d, v.at).to_u64()
+    if v.at + 2 + n > d.len() { return "" }
+    std.text.from_utf8_lossy(d[v.at + 2..v.at + 2 + n])
+}
+
+/// A file reference is either a path or, in recent patches, the path's hash.
+pub fn file_ref(d: [u8], v: Val) -> u64 {
+    if v.ty == 18 { u64_at(d, v.at) } else if v.ty == 16 { let s = text(d, v); if s.len() == 0 { 0 } else { path_hash(s) } } else { 0 }
+}
+
+pub fn num(d: [u8], v: Val, other: f32) -> f32 {
+    match v.ty {
+        10 => f32_at(d, v.at)
+        1 | 3 | 0x87 => u8_at(d, v.at).to_f32()
+        2 => u8_at(d, v.at).to_i8().to_f32()
+        4 => u16_at(d, v.at).to_i16().to_f32()
+        5 => u16_at(d, v.at).to_f32()
+        6 => i32_at(d, v.at).to_f32()
+        7 => u32_at(d, v.at).to_f32()
+        0x85 => if u8_at(d, v.at + 1) > 0 { num(d, Val { ty: u8_at(d, v.at), at: v.at + 2 }, other) } else { other }
+        _ => other
+    }
+}
+pub fn get_num(d: [u8], st: u64, name: str, other: f32) -> f32 { num(d, get(d, st, name), other) }
+pub fn flag(d: [u8], st: u64, name: str) -> bool { get_num(d, st, name, 0.0) != 0.0 }
+pub fn hash32(d: [u8], v: Val) -> u32 { if v.ty == 17 || v.ty == 0x84 { u32_at(d, v.at) } else { 0 } }
+
+/// One object of a loaded property file.
+@derive(Copy)
+pub struct Obj {
+    hash: u32
+    cls: u32
+    file: u32
+    at: u64
+}
+
+/// The property files a skin links to, searched as one.
+pub struct Props {
+    files: Vec<Vec<u8>>
+    objs: Vec<Obj>
+}
+
+pub fn Props.new() -> Props { Props { files: [], objs: [] } }
+
+/// Adds one property file and returns the paths it links to.
+pub fn Props.add(mut p: Props, move d: Vec<u8>) -> Vec<str> {
+    let links: Vec<str> = []
+    let at: u64 = 0
+    if u8_at(d, 0) == 'P' && u8_at(d, 1) == 'T' { at = 12 }
+    if u8_at(d, at) != 'P' || u8_at(d, at + 1) != 'R' { return links }
+    let version = u32_at(d, at + 4)
+    at += 8
+    if version >= 2 {
+        let n = u32_at(d, at)
+        at += 4
+        for _i in 0..n {
+            links.push(text(d, Val { ty: 16, at }))
+            at += 2 + u16_at(d, at).to_u64()
+        }
+    }
+    let n = u32_at(d, at).to_u64()
+    let classes = at + 4
+    at = classes + n * 4
+    let file = p.files.len().to_u32()
+    for i in 0..n {
+        if at + 10 > d.len() { break }
+        p.objs.push(Obj { hash: u32_at(d, at + 4), cls: u32_at(d, classes + i * 4), file, at: at + 8 })
+        at += 4 + u32_at(d, at).to_u64()
+    }
+    p.files.push(move d)
+    links
+}
+
+pub fn Props.find(p: Props, hash: u32) -> Option<Obj> {
+    if hash == 0 { return .None }
+    for o in p.objs { if o.hash == hash { return .Some(o) } }
+    .None
+}
+pub fn Props.first(p: Props, cls: u32) -> Option<Obj> {
+    for o in p.objs { if o.cls == cls { return .Some(o) } }
+    .None
+}

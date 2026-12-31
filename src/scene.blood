@@ -1,0 +1,786 @@
+namespace vitrine
+
+pub struct Cue { effect: u32, bone: u32, aim: u32, from: f32, until: f32, kill: bool }
+pub struct Peek { show: Vec<u32>, hide: Vec<u32>, from: f32, until: f32 }
+pub struct Motion { hash: u32, name: str, lower: str, file: u64, cues: Vec<Cue>, peeks: Vec<Peek>, snaps: Vec<Snap> }
+pub struct Effect { hash: u32, name: str, lower: str, obj: Obj, bone: u32, aim: u32 }
+
+/// A particle mesh with its own skeleton and animation.
+pub struct Rig { model: Model, clip: Clip }
+
+/// The skin on screen: its files, mesh, animations, effects and the state of playback.
+pub struct Scene {
+    root: str
+    wad: Option<Wad>
+    more: Vec<Wad>
+    more_tried: bool
+    props: Props
+    model: Option<Model>
+    size: f32
+    motions: Vec<Motion>
+    effects: Vec<Effect>
+    /// Effect keys used by animations, to effect objects.
+    keys: Map<u32, u32>
+    standing: Vec<(u32, u32, u32)>
+    mats: Vec<Mat>
+    shaders: Shaders
+    /// The floor grid; off on flat backgrounds so they can be keyed out.
+    floor: bool
+    self_light: f32
+    /// Names this skin answers to when effects are filtered by skin.
+    tags: Vec<str>
+    /// Each material's object and base texture, to read it again when the mood changes.
+    mat_src: Vec<(u32, u64)>
+    blank: Map<u64, bool>
+    mood: Mood
+    forms: Vec<Form>
+    auras: Vec<Aura>
+    /// Upgrade objects, and what the skin has without any of them.
+    gears: Vec<u32>
+    born_hidden: Vec<u32>
+    gear_show: Vec<u32>
+    gear_hide: Vec<u32>
+    own_keys: Map<u32, u32>
+    own_standing: Vec<(u32, u32, u32)>
+    next_check: f32
+    clock: f32
+    uid: u32
+    points: Map<u64, Vec<V3>>
+    rigs: Vec<Rig>
+    rig_at: Map<u64, i32>
+    tex: Map<u64, u32>
+    solids: Map<u64, (u32, u32, u32)>
+    clip: Clip
+    /// Parts in drawing order, and the skin's own reflection, glow map and rim light.
+    order: Vec<u32>
+    shine: (u32, u32)
+    shine_c: Vec<f32>
+    probed: bool
+    motion: i32
+    /// The body's spells, what the current animation launches, the time that takes past its end, and the pose held meanwhile.
+    body: str
+    casts: Vec<Cast>
+    casts_read: bool
+    /// Effects that others start as their children.
+    kids: Vec<u32>
+    acts: Vec<Launch>
+    tail: f32
+    rest: Clip
+    rest_at: i32
+    time: f32
+    playing: bool
+    repeat: bool
+    speed: f32
+    show_fx: bool
+    systems: Vec<System>
+    solo: i32
+    world: Vec<M34>
+    rows: Vec<f32>
+    rand: Rand
+    names: Vec<(u32, str)>
+    extras: Vec<(str, Vec<str>)>
+    missing: u32
+    dirty: bool
+}
+
+pub fn Scene.new(root: str) -> Scene {
+    Scene {
+        root: root.clone(), wad: .None, more: [], more_tried: false, props: Props.new(), model: .None, size: 1.0, motions: [], effects: [], keys: Map.new(), standing: [], mats: [], shaders: Shaders.new(), floor: true, self_light: 0.0, tags: [], mat_src: [], blank: Map.new(), mood: Mood.new(), forms: [], auras: [], gears: [], born_hidden: [], gear_show: [], gear_hide: [], own_keys: Map.new(), own_standing: [], next_check: 0.0, clock: 0.0, uid: 0, points: Map.new(), rigs: [], rig_at: Map.new(), tex: Map.new(), solids: Map.new()
+        clip: Clip.empty(), order: [], shine: (0, 0), shine_c: [], probed: false, motion: -1, body: "", casts: [], casts_read: false, kids: [], acts: [], tail: 0.0, rest: Clip.empty(), rest_at: -1, time: 0.0, playing: true, repeat: true, speed: 1.0, show_fx: true, systems: [], solo: -1, world: [], rows: [], rand: Rand { s: 0x9E37_79B9 }, names: [], extras: [], missing: 0, dirty: true
+    }
+}
+
+/// Unpacks the built-in name list: clip names, then "hash name" lines, then each archive's extra characters.
+fn Scene.read_names(mut s: Scene) needs { Win } {
+    if s.names.len() > 0 { return }
+    let probe: Vec<u8> = Vec.zeroed_u8(1)
+    let size = Win.names(mut probe).to_u64()
+    let packed = Vec.zeroed_u8(size)
+    let _ = Win.names(mut packed)
+    let raw = std.compress.zstd.decompress(packed, 4_000_000) catch { _ => return }
+    let part: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        let from = at
+        let end = std.bytes.next_line(raw, mut at)
+        if end == from { part += 1; continue }
+        if part == 0 { let n = std.text.from_utf8_lossy(raw[from..end]); s.names.push((key(n), n)); continue }
+        if part == 1 && end > from + 9 { s.names.push((hex_u32(raw[from..from + 8]), std.text.from_utf8_lossy(raw[from + 9..end]))); continue }
+        let l = std.text.from_utf8_lossy(raw[from..end]).split(" ")
+        if l.len() > 1 { let first = l[0].clone(); let _ = l.remove(0) ?? ""; s.extras.push((move first, move l)) }
+    }
+    s.names.sort_by { a, b => a.0.cmp(b.0) }
+}
+fn hex_u32(d: [u8]) -> u32 {
+    let v: u32 = 0
+    for c in d { v = v << 4 | hex_digit(c) }
+    v
+}
+fn Scene.name_of(s: Scene, h: u32) -> str {
+    let lo: u64 = 0
+    let hi = s.names.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.names[mid].0 == h { return s.names[mid].1.clone() }
+        if s.names[mid].0 < h { lo = mid + 1 } else { hi = mid }
+    }
+    "0x${hex(h.to_u64(), 8)}"
+}
+/// Other bodies shipped with a champion: pets, summons, transformed forms.
+pub fn Scene.extras_of(mut s: Scene, alias: str) -> Vec<str> needs { Win } {
+    s.read_names()
+    let a = std.text.ascii_lower_str(alias)
+    for e in s.extras { if e.0 == a { return e.1.clone() } }
+    []
+}
+
+fn Scene.fetch(mut s: Scene, h: u64) -> Vec<u8> needs { Win } fails { Bad } {
+    if s.wad is .Some(w) { if w.find(h) is .Some(_) { return w.read(h)? } }
+    if !s.more_tried {
+        s.more_tried = true
+        for n in ["Global.wad.client", "Maps/Shipping/Common.wad.client", "DATA.wad.client", "Shaders/Shaders.wad.client"] {
+            let w = Wad.open("${s.root}/Game/DATA/FINAL/$n") catch { _ => continue }
+            s.more.push(move w)
+        }
+    }
+    for w in s.more { if w.find(h) is .Some(_) { return w.read(h)? } }
+    fail Bad { why: "Missing file ${hex(h, 16)}" }
+}
+fn Scene.image(mut s: Scene, h: u64) -> u32 needs { Win } {
+    if h == 0 { return 0 }
+    if s.tex.lookup(h) is .Some(t) { return t }
+    let t: u32 = 0
+    let d = s.fetch(h) catch { Bad { .. } => [] }
+    if d.len() > 0 { t = load_tex(d) }
+    if t == 0 { s.missing += 1 }
+    s.tex.insert(h, t)
+    t
+}
+fn Scene.solid(mut s: Scene, h: u64) -> (u32, u32, u32) needs { Win } {
+    if h == 0 { return (0, 0, 0) }
+    if s.solids.lookup(h) is .Some(t) { return t }
+    let r: (u32, u32, u32) = (0, 0, 0)
+    let d = s.fetch(h) catch { Bad { .. } => [] }
+    let m = load_solid(d) catch { Bad { .. } => Solid { vb: 0, ib: 0, count: 0 } }
+    if m.vb == 0 { s.missing += 1 }
+    r = (m.vb, m.ib, m.count)
+    s.solids.insert(h, r)
+    r
+}
+
+pub fn Scene.clear(mut s: Scene) needs { Win } {
+    for t in s.tex.values_view() { Win.free(t, 0) }
+    for m in s.solids.values_view() { Win.free(0, m.0); Win.free(0, m.1) }
+    if s.model is .Some(m) { m.release() }
+    Win.flush()
+    for r in s.rigs { r.model.release() }
+    s.rigs.clear()
+    s.rig_at = Map.new()
+    s.points = Map.new()
+    s.mats.clear()
+    s.mat_src.clear()
+    s.blank = Map.new()
+    s.mood = Mood.new()
+    s.forms.clear()
+    s.auras.clear()
+    s.gears.clear()
+    s.born_hidden.clear()
+    s.gear_show.clear()
+    s.gear_hide.clear()
+    s.model = .None
+    s.tex = Map.new()
+    s.solids = Map.new()
+    s.keys = Map.new()
+    s.props = Props.new()
+    s.motions.clear()
+    s.casts.clear()
+    s.casts_read = false
+    s.acts.clear()
+    s.tail = 0.0
+    s.rest = Clip.empty()
+    s.rest_at = -1
+    s.effects.clear()
+    s.standing.clear()
+    s.systems.clear()
+    s.clip = Clip.empty()
+    s.motion = -1
+    s.solo = -1
+    s.time = 0.0
+    s.missing = 0
+    s.dirty = true
+}
+
+/// The colour texture of a material: the sampler whose name says so, else the first one.
+fn material_image(p: Props, link: u32, base: u64) -> u64 {
+    let .Some(o) = p.find(link) else { return 0 }
+    let d: [u8] = p.files[o.file.to_u64()]
+    let best: u64 = 0
+    let score: u32 = 0
+    for x in items(d, material_field(d, o.at, "samplerValues")) {
+        let st = sub(d, x)
+        let n = std.text.ascii_lower_str(text(d, get(d, st, "TextureName")))
+        let h = file_ref(d, get(d, st, "texturePath"))
+        // The skin's own texture among the samplers settles it.
+        let k: u32 = if h == base && h != 0 { 9 } else if n == "main_texture" { 7 } else if n == "diffuse_texture" || n == "diffusetexture" || n == "diffuse_color" { 6 } else if n.starts_with("diffuse") { 5 } else if n.contains("diffuse") { 4 } else if n.contains("main") || n.contains("base") || n.contains("albedo") { 3 } else if n.contains("color") { 2 } else { 1 }
+        if h != 0 && k > score { best = h; score = k }
+    }
+    best
+}
+
+/// Loads any character folder of an archive: a champion's skin or one of its extra bodies.
+pub fn Scene.load(mut s: Scene, alias: str, body: str, skin: u32) needs { Win } fails { Bad } {
+    s.clear()
+    s.body = body.clone()
+    s.read_names()
+    let path = "${s.root}/Game/DATA/FINAL/Champions/$alias.wad.client"
+    if !(s.wad is .Some(w) && w.path == path) { s.wad = .Some(Wad.open(path)?) }
+    let dir = "data/characters/$body/skins/skin"
+    let first = path_hash("$dir$skin.bin")
+    let main = s.fetch(first) catch { Bad { .. } => s.fetch(path_hash("${dir}0.bin"))? }
+    // Follow links breadth-first; each file is read once.
+    let seen: Vec<u64> = [first]
+    let todo = s.props.add(move main)
+    let at: u64 = 0
+    while at < todo.len() && at < 200 {
+        let h = path_hash(todo[at])
+        at += 1
+        if seen.contains(h) { continue }
+        seen.push(h)
+        let d = s.fetch(h) catch { Bad { .. } => continue }
+        for l in s.props.add(move d) { todo.push(l.clone()) }
+    }
+    let .Some(o) = s.props.first(key("SkinCharacterDataProperties")) else { fail Bad { why: "No skin data" } }
+    let d = s.props.files[o.file.to_u64()].clone()
+    s.tags = [std.text.ascii_lower_str(text(d, get(d, o.at, "championSkinName"))), "${body}skin${if skin < 10 { "0" } else { "" }}$skin"]
+    let mesh = get_sub(d, o.at, "skinMeshProperties")
+    let skn = s.fetch(file_ref(d, get(d, mesh, "simpleSkin")))?
+    let m = load_skn(skn)?
+    let skl = s.fetch(file_ref(d, get(d, mesh, "skeleton"))) catch { Bad { .. } => [] }
+    load_skl(skl, mut m) catch { Bad { .. } => () }
+    s.size = get_num(d, mesh, "skinScale", 1.0)
+    s.self_light = get_num(d, mesh, "selfIllumination", 0.0) * 0.3
+    if s.size <= 0.0 { s.size = 1.0 }
+    let base = file_ref(d, get(d, mesh, "texture"))
+    let whole = s.image(base)
+    let main_mat = s.add_material(hash32(d, get(d, mesh, "Material")), base)
+    let gloss = s.image(file_ref(d, get(d, mesh, "glossTexture")))
+    for p in mut m.parts { p.tex = whole; p.mat = main_mat; p.gloss = gloss }
+    s.read_shine(d, mesh, gloss != 0)
+    for x in items(d, get(d, mesh, "materialOverride")) {
+        let st = sub(d, x)
+        let part = key(text(d, get(d, st, "submesh")))
+        let h = file_ref(d, get(d, st, "texture"))
+        let k = s.add_material(hash32(d, get(d, st, "Material")), if h != 0 { h } else { base })
+        let t = s.image(h)
+        let shiny = s.image(file_ref(d, get(d, st, "glossTexture")))
+        for p in mut m.parts { if p.hash == part { p.special = true; if shiny != 0 { p.gloss = shiny }; if t != 0 { p.tex = t }; if t != 0 || k >= 0 { p.mat = k } } }
+    }
+    for p in mut m.parts { p.own_tex = p.tex; p.own_mat = p.mat }
+    let hidden = text(d, get(d, mesh, "initialSubmeshToHide")).replace(",", " ").split(" ")
+    for n in hidden {
+        let h = key(n.trim())
+        for p in mut m.parts { if p.hash == h { p.on = false; p.base_on = false; s.born_hidden.push(h) } }
+    }
+    s.order = order_of(m, text(d, get(d, mesh, "submeshRenderOrder")))
+    s.model = .Some(move m)
+    s.read_resolver(hash32(d, get(d, o.at, "mResourceResolver")))
+    for x in items(d, get(d, o.at, "mAdditionalResourceResolvers")) { s.read_resolver(hash32(d, x)) }
+    for x in items(d, get(d, o.at, "idleParticlesEffects")) {
+        let st = sub(d, x)
+        s.standing.push((hash32(d, get(d, st, "effectKey")), key(text(d, get(d, st, "boneName"))), key(text(d, get(d, st, "targetBoneName")))))
+    }
+    s.read_motions(hash32(d, get(d, get_sub(d, o.at, "SkinAnimationProperties"), "AnimationGraphData")))
+    for x in items(d, get(d, get_sub(d, o.at, "SkinUpgradeData"), "mGearSkinUpgrades")) { s.gears.push(hash32(d, x)) }
+    s.own_keys = s.keys.clone()
+    s.own_standing = s.standing.clone()
+    s.shaders.bundle = []
+    s.shaders.bundle_name = 0
+    s.read_auras(d, o.file.to_u64(), o.at, body)
+    let vfx = key("VfxSystemDefinitionData")
+    for q in s.props.objs {
+        if q.cls != vfx { continue }
+        let f: [u8] = s.props.files[q.file.to_u64()]
+        let n = text(f, get(f, q.at, "particleName"))
+        if n.len() == 0 { n = s.name_of(q.hash) }
+        let bone: u32 = 0
+        let aim: u32 = 0
+        for k in s.motions { for c in k.cues { if bone == 0 && (s.keys.lookup(c.effect) ?? 0) == q.hash { bone = c.bone; aim = c.aim } } }
+        for w in s.standing { if bone == 0 && (s.keys.lookup(w.0) ?? w.0) == q.hash { bone = w.1; aim = w.2 } }
+        for a in s.auras { for w in a.effects { if bone == 0 && (s.keys.lookup(w.0) ?? w.0) == q.hash { bone = w.1; aim = w.2 } } }
+        s.effects.push(Effect { hash: q.hash, lower: fold(n), name: move n, obj: q, bone, aim })
+    }
+    s.effects.sort_by { a, b => a.lower.cmp(b.lower) }
+    if s.gears.len() > 0 { s.wear() } else { s.start() }
+    let pick: i32 = -1
+    for want in ["idle1", "idle_base", "idle1_base", "idle"] { for i in 0..s.motions.len() { if pick < 0 && s.motions[i].lower == want { pick = i.to_i32() } } }
+    for i in 0..s.motions.len() { if pick < 0 && s.motions[i].lower.contains("idle1") && !s.motions[i].lower.contains("_to_") { pick = i.to_i32() } }
+    for i in 0..s.motions.len() { if pick < 0 && s.motions[i].lower.contains("idle") { pick = i.to_i32() } }
+    if pick < 0 && s.motions.len() > 0 { pick = 0 }
+    s.rest_at = pick
+    s.play(pick)
+}
+
+/// Drawing order: plain parts, then parts with a material, then those the skin lists, in its order.
+fn order_of(m: Model, list: str) -> Vec<u32> {
+    let names = std.text.ascii_lower_str(list).replace(",", " ").split(" ")
+    let out: Vec<u32> = []
+    for pass in 0..2u32 { for i in 0..m.parts.len() { if !names.contains(std.text.ascii_lower_str(m.parts[i].name)) && (m.parts[i].mat >= 0) == (pass == 1) { out.push(i.to_u32()) } } }
+    for n in names { for i in 0..m.parts.len() { if n.len() > 0 && std.text.ascii_lower_str(m.parts[i].name) == n && !out.contains(i.to_u32()) { out.push(i.to_u32()) } } }
+    out
+}
+fn Scene.read_shine(mut s: Scene, d: [u8], mesh: u64, gloss: bool) needs { Win } {
+    let lit = s.image(file_ref(d, get(d, mesh, "emissiveTexture")))
+    let map = s.image(file_ref(d, get(d, mesh, "reflectionMap")))
+    let tint = get_vec(d, mesh, "reflectionFresnelColor", v4(0.0, 0.0, 0.0, 1.0))
+    let rim = get_vec(d, mesh, "fresnelColor", v4(0.0, 0.0, 0.0, 1.0))
+    let c: Vec<f32> = []
+    push4(mut c, v4(get_num(d, mesh, "reflectionFresnel", 1.0), get_num(d, mesh, "reflectionOpacityDirect", 0.0), get_num(d, mesh, "reflectionOpacityGlancing", 1.0), 0.0))
+    push4(mut c, tint)
+    push4(mut c, v4(rim.x, rim.y, rim.z, get_num(d, mesh, "fresnel", 1.0)))
+    push4(mut c, v4(if lit != 0 { 1.0 } else { 0.0 }, if map != 0 { 1.0 } else { 0.0 }, if gloss { 1.0 } else { 0.0 }, 0.0))
+    s.shine = (lit, map)
+    s.shine_c = move c
+}
+/// Loads what shiny surfaces reflect: the probe Summoner's Rift itself carries.
+pub fn Scene.probe(mut s: Scene) needs { Win } {
+    if s.probed { return }
+    s.probed = true
+    let w = Wad.open("${s.root}/Game/DATA/FINAL/Maps/Shipping/Map11.wad.client") catch { Bad { .. } => return }
+    let raw = w.read(path_hash("data/maps/mapgeometry/map11/base_srx.materials.bin")) catch { Bad { .. } => return }
+    let p = Props.new()
+    let _ = p.add(move raw)
+    for o in p.objs {
+        if o.cls != key("MapPlaceableContainer") { continue }
+        let d: [u8] = p.files[o.file.to_u64()]
+        for x in pairs(d, get(d, o.at, "items")) {
+            if sub_class(d, x.1) != key("MapCubemapProbe") { continue }
+            let q = sub(d, x.1)
+            let image = w.read(file_ref(d, get(d, q, "CubemapProbePath"))) catch { Bad { .. } => continue }
+            let t = load_tex(image)
+            if t != 0 { Win.probe(t, get_num(d, q, "CubemapProbeScale", 1.0)); return }
+        }
+    }
+}
+
+fn Scene.add_material(mut s: Scene, link: u32, base: u64) -> i32 needs { Win } {
+    if link == 0 { return -1 }
+    for i in 0..s.mat_src.len() { if s.mat_src[i].0 == link && s.mat_src[i].1 == base { return i.to_i32() } }
+    let .Some(m) = s.read_material(link, base) else { return -1 }
+    s.mats.push(m)
+    s.mat_src.push((link, base))
+    s.mats.len().to_i32() - 1
+}
+
+fn Scene.read_resolver(mut s: Scene, link: u32) {
+    let .Some(o) = s.props.find(link) else { return }
+    let add: Vec<(u32, u32)> = []
+    let d: [u8] = s.props.files[o.file.to_u64()]
+    for p in pairs(d, get(d, o.at, "resourceMap")) { add.push((hash32(d, p.0), hash32(d, p.1))) }
+    for p in add { s.keys.insert(p.0, p.1) }
+}
+
+fn hashes(d: [u8], v: Val) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in items(d, v) { out.push(if x.ty == 16 { key(text(d, x)) } else { hash32(d, x) }) }
+    out
+}
+
+fn Scene.read_motions(mut s: Scene, link: u32) {
+    let o = match s.props.find(link) { .Some(x) => x, .None => match s.props.first(key("AnimationGraphData")) { .Some(x) => x, .None => return } }
+    let d = s.props.files[o.file.to_u64()].clone()
+    let atomic = key("AtomicClipData")
+    for p in pairs(d, get(d, o.at, "mClipDataMap")) {
+        if sub_class(d, p.1) != atomic { continue }
+        let st = sub(d, p.1)
+        let file = file_ref(d, get(d, get_sub(d, st, "mAnimationResourceData"), "mAnimationFilePath"))
+        if file == 0 { continue }
+        let h = hash32(d, p.0)
+        let name = s.name_of(h)
+        let m = Motion { hash: h, lower: std.text.ascii_lower_str(name), name: move name, file, cues: [], peeks: [], snaps: [] }
+        for e in pairs(d, get(d, st, "mEventDataMap")) {
+            let c = sub_class(d, e.1)
+            let q = sub(d, e.1)
+            let from = get_num(d, q, "mStartFrame", 0.0)
+            let until = get_num(d, q, "mEndFrame", 1000000.0)
+            if c == key("ParticleEventData") {
+                let effect = hash32(d, get(d, q, "mEffectKey"))
+                let list = items(d, get(d, q, "mParticleEventDataPairList"))
+                for b in list { m.cues.push(Cue { effect, bone: hash32(d, get(d, sub(d, b), "mBoneName")), aim: hash32(d, get(d, sub(d, b), "mTargetBoneName")), from, until, kill: flag(d, q, "mIsKillEvent") }) }
+                if list.len() == 0 { m.cues.push(Cue { effect, bone: 0, aim: 0, from, until, kill: flag(d, q, "mIsKillEvent") }) }
+            }
+            if c == key("SubmeshVisibilityEventData") { m.peeks.push(Peek { show: hashes(d, get(d, q, "mShowSubmeshList")), hide: hashes(d, get(d, q, "mHideSubmeshList")), from, until }) }
+            if c == key("JointSnapEventData") { m.snaps.push(Snap { who: hash32(d, get(d, q, "mJointNameToOverride")), to: hash32(d, get(d, q, "mJointNameToSnapTo")), from, until }) }
+        }
+        s.motions.push(move m)
+    }
+    s.motions.sort_by { a, b => a.lower.cmp(b.lower) }
+}
+
+/// Starts the effects a skin always wears.
+fn Scene.start(mut s: Scene) needs { Win } {
+    for a in mut s.auras { a.on = false }
+    for e in s.standing.clone() { let h = s.keys.lookup(e.0) ?? 0; s.spawn(h, e.1, e.2, 0, 1000000.0) }
+}
+
+pub fn Scene.spawn(mut s: Scene, hash: u32, bone: u32, aim: u32, tag: u32, until: f32) needs { Win } {
+    let at: i32 = -1
+    let to: i32 = -1
+    if aim != 0 { if s.model is .Some(m) { if m.joint(aim) is .Some(i) { to = i.to_i32() } } }
+    if s.model is .Some(m) { if m.joint(bone) is .Some(i) { at = i.to_i32() } }
+    let root = if at >= 0 && at.to_u64() < s.world.len() { s.world[at.to_u64()] } else { IDENTITY }
+    let n = s.systems.len()
+    s.launch(hash, root, at, tag, until, 0, 0, 0)
+    if s.systems.len() > n { s.systems[n].aim = to; if to >= 0 && to.to_u64() < s.world.len() { s.systems[n].target = s.world[to.to_u64()] } }
+}
+fn Scene.launch(mut s: Scene, hash: u32, root: M34, bone: i32, tag: u32, until: f32, depth: u32, on_sys: u32, on_bit: u32) needs { Win } {
+    let .Some(o) = s.props.find(hash) else { return }
+    if o.cls != key("VfxSystemDefinitionData") || s.systems.len() > 200 { return }
+    let d = s.props.files[o.file.to_u64()].clone()
+    let list: Vec<Emitter> = []
+    for name in ["complexEmitterDefinitionData", "simpleEmitterDefinitionData"] {
+        for x in items(d, get(d, o.at, name)) {
+            let st = sub(d, x)
+            if st == 0 { continue }
+            let e = read_emitter(d, st, list.len().to_u32())
+            if e.shape == .Skip { continue }
+            // Shared effects carry layers meant for one skin, or for all but one.
+            let filter = get_sub(d, st, "Filtering")
+            if s.tagged(d, get(d, filter, "keywordsExcluded")) { continue }
+            let need = get(d, filter, "keywordsRequired")
+            if items(d, need).len() > 0 && !s.tagged(d, need) { continue }
+            let bend = get_sub(d, st, "distortionDefinition")
+            e.cube = s.image(file_ref(d, get(d, get_sub(d, st, "reflectionDefinition"), "reflectionMapTexture")))
+            let from = file_ref(d, get(d, st, "emissionMeshName"))
+            if from != 0 { e.surface = s.surface(from) }
+            for x2 in items(d, get(d, st, "materialOverrideDefinitions")) { for w in swaps_of(d, sub(d, x2)) { let t = s.image(w.1); if t != 0 { e.swaps.push((w.0, t)) } } }
+            let mu = get_sub(d, st, "textureMult")
+            let er = get_sub(d, st, "alphaErosionDefinition")
+            e.tex = [s.image(file_ref(d, get(d, st, "texture"))), s.image(file_ref(d, get(d, mu, "textureMult"))), s.image(file_ref(d, get(d, er, "erosionMapName"))), s.image(file_ref(d, get(d, st, "particleColorTexture"))), s.image(file_ref(d, get(d, get_sub(d, st, "paletteDefinition"), "paletteTexture")))]
+            if bend != 0 { e.tex[4] = s.image(file_ref(d, get(d, bend, "normalMapTexture"))); if e.tex[4] == 0 || e.bend == 0.0 { continue } }
+            if e.shape == .Solid {
+                let mesh = get_sub(d, get_sub(d, st, "primitive"), "mMesh")
+                let h = file_ref(d, get(d, mesh, "mSimpleMeshName"))
+                if h == 0 { h = file_ref(d, get(d, mesh, "mMeshName")) }
+                let bones = file_ref(d, get(d, mesh, "mMeshSkeletonName"))
+                if bones != 0 && get(d, mesh, "mSimpleMeshName").ty == 255 { e.rig = s.rig(h, bones, file_ref(d, get(d, mesh, "mAnimationName"))) }
+                if e.rig >= 0 { list.push(move e); continue }
+                let g = s.solid(h)
+                e.solid = g.0
+                e.solid_ib = g.1
+                e.solid_n = g.2
+                if g.0 == 0 { continue }
+            }
+            list.push(move e)
+        }
+    }
+    for i in 0..list.len() { let k: Vec<(u32, u32)> = []; for c in list[i].children { k.push((s.keys.lookup(c.0) ?? c.0, c.1)) }; list[i].children = move k }
+    // A mask nobody writes would hide everything that waits for it.
+    for i in 0..list.len() {
+        if list[i].stencil != 2 { continue }
+        let made = false
+        for e in list { if e.stencil == 1 && e.stencil_ref == list[i].stencil_ref { made = true } }
+        if !made { list[i].stencil = 0 }
+    }
+    let local = IDENTITY
+    let tv = get(d, o.at, "transform")
+    if tv.ty == 14 { local = from_axes(vec3_at(d, tv.at), vec3_at(d, tv.at + 16), vec3_at(d, tv.at + 32), vec3_at(d, tv.at + 48)) }
+    let swaps: Vec<(u32, u32)> = []
+    for x in items(d, get(d, o.at, "materialOverrideDefinitions")) { for w in swaps_of(d, sub(d, x)) { let t = s.image(w.1); if t != 0 { swaps.push((w.0, t)) } } }
+    s.uid += 1
+    let start = root.then_local(local)
+    s.systems.push(System { hash, trip: 0.0, start: ZERO, goal: ZERO, rise: 0.0, aim: -1, target: IDENTITY, id: s.uid, on_sys, on_bit, local, last: start.origin(), speed: 0.0, swaps: move swaps, emitters: move list, root: start, bone, age: 0.0, ending: false, tag, until, depth })
+    s.dirty = true
+}
+
+fn Scene.tagged(s: Scene, d: [u8], list: Val) -> bool {
+    for x in items(d, list) { if s.tags.contains(std.text.ascii_lower_str(text(d, x))) { return true } }
+    false
+}
+fn swaps_of(d: [u8], st: u64) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let h = file_ref(d, get(d, st, "baseTexture"))
+    if h == 0 { return out }
+    let names = get(d, st, "subMeshName")
+    if names.ty == 16 { out.push((key(text(d, names)), h)) }
+    for x in items(d, names) { out.push((key(text(d, x)), h)) }
+    out
+}
+fn Scene.surface(mut s: Scene, h: u64) -> Vec<V3> needs { Win } {
+    if s.points.lookup(h) is .Some(p) { return p }
+    let d = s.fetch(h) catch { Bad { .. } => [] }
+    let p = mesh_points(d)
+    s.points.insert(h, p.clone())
+    p
+}
+fn Scene.rig(mut s: Scene, mesh: u64, bones: u64, move_file: u64) -> i32 needs { Win } {
+    let k = mesh ^ move_file
+    if s.rig_at.lookup(k) is .Some(i) { return i }
+    let at: i32 = -1
+    let d = s.fetch(mesh) catch { Bad { .. } => [] }
+    let b = s.fetch(bones) catch { Bad { .. } => [] }
+    let ok = true
+    let m = load_skn(d) catch { Bad { .. } => { ok = false; Model { vb: 0, ib: 0, stride: 52, parts: [], joints: [], influences: [], tris: 0 } } }
+    if ok {
+        load_skl(b, mut m) catch { Bad { .. } => () }
+        let a = s.fetch(move_file) catch { Bad { .. } => [] }
+        let c = load_anm(a) catch { Bad { .. } => Clip.empty() }
+        c.bind(m)
+        at = s.rigs.len().to_i32()
+        s.rigs.push(Rig { model: move m, clip: move c })
+    }
+    s.rig_at.insert(k, at)
+    at
+}
+
+/// Switches animation; -1 is the rest pose.
+pub fn Scene.play(mut s: Scene, i: i32) needs { Win } {
+    s.motion = i
+    s.time = 0.0
+    s.clip = Clip.empty()
+    s.drop_tagged()
+    if i >= 0 && i.to_u64() < s.motions.len() {
+        let d = s.fetch(s.motions[i.to_u64()].file) catch { Bad { .. } => [] }
+        let c = load_anm(d) catch { Bad { .. } => Clip.empty() }
+        if s.model is .Some(m) { c.bind(m) }
+        s.clip = move c
+    }
+    s.stage()
+    if s.tail > 0.0 && s.rest.length <= 0.0 && s.rest_at >= 0 {
+        let d = s.fetch(s.motions[s.rest_at.to_u64()].file) catch { Bad { .. } => [] }
+        let c = load_anm(d) catch { Bad { .. } => Clip.empty() }
+        if s.model is .Some(m) { c.bind(m) }
+        s.rest = move c
+    }
+    s.pose()
+    s.settle()
+    s.cues(-1.0, 0.0)
+    s.dirty = true
+}
+fn Scene.drop_tagged(mut s: Scene) { for q in mut s.systems { if q.tag == 1 { q.ending = true } } }
+
+/// Fires the animation's effect events between two moments.
+fn Scene.cues(mut s: Scene, from: f32, to: f32) needs { Win } {
+    if s.motion < 0 || !s.show_fx || s.solo >= 0 { return }
+    let fps = s.clip.fps
+    let go: Vec<(u32, u32, f32, u32)> = []
+    for c in s.motions[s.motion.to_u64()].cues {
+        let t = (c.from / fps).min((s.clip.length - 0.001).max(0.0))
+        if !c.kill && t > from && t <= to { go.push((c.effect, c.bone, (c.until / fps).min(s.clip.length), c.aim)) }
+    }
+    for g in go { let h = s.keys.lookup(g.0) ?? g.0; s.spawn(h, g.1, g.3, 1, g.2) }
+    for a in s.acts.clone() { if a.at > from && a.at <= to { s.act(a) } }
+}
+
+fn Scene.pose(mut s: Scene) {
+    let .Some(m) = s.model else { return }
+    if s.time > s.clip.length && s.rest.length > 0.0 { pose(m, s.rest, std.f32.rem_euclid(s.time - s.clip.length, s.rest.length), [], scaled(s.size), mut s.world, mut s.rows); return }
+    let snaps: Vec<Snap> = []
+    let frame = s.time * s.clip.fps
+    if s.motion >= 0 { for x in s.motions[s.motion.to_u64()].snaps { snaps.push(Snap { from: x.from / s.clip.fps, until: x.until / s.clip.fps, ..x }) } }
+    pose(m, s.clip, s.time, snaps, scaled(s.size), mut s.world, mut s.rows)
+    let _ = frame
+}
+
+/// Which parts show right now: the skin's own choice, then what the animation changes.
+pub fn Scene.shown(s: Scene, p: Part) -> bool {
+    if p.on != p.base_on { return p.on }
+    let on = p.on
+    if s.gear_show.contains(p.hash) { on = true }
+    if s.gear_hide.contains(p.hash) { on = false }
+    for a in s.auras { if a.on { if a.show.contains(p.hash) { on = true }; if a.hide.contains(p.hash) { on = false } } }
+    let f = s.time * s.clip.fps
+    if s.motion < 0 || s.time > s.clip.length { return on }
+    for k in s.motions[s.motion.to_u64()].peeks {
+        if f < k.from || f > k.until { continue }
+        if k.show.contains(p.hash) { on = true }
+        if k.hide.contains(p.hash) { on = false }
+    }
+    on
+}
+
+pub fn Scene.moving(s: Scene) -> bool {
+    if !s.playing { return false }
+    if s.clip.length > 0.0 || s.systems.len() > 0 { return true }
+    for m in s.mats { if m.moving() { return true } }
+    false
+}
+
+pub fn Scene.advance(mut s: Scene, real: f32) needs { Win } {
+    let dt = real * s.speed
+    s.clock += dt
+    if s.clock >= s.next_check || s.clock < s.next_check - 1.0 { s.next_check = s.clock + 0.1; s.settle() }
+    if s.clip.length > 0.0 {
+        let was = s.time
+        s.time += dt
+        let len = s.length()
+        if s.time >= len {
+            s.cues(was, len)
+            if s.repeat { s.drop_tagged(); s.time = std.f32.rem_euclid(s.time, len); s.pose(); s.cues(-1.0, s.time) } else { s.time = len; if s.systems.len() == 0 { s.playing = false } }
+        } else { s.pose(); s.cues(was, s.time) }
+    }
+    // Child effects ride on the particle that made them, and end with it.
+    for i in 0..s.systems.len() {
+        if s.systems[i].on_sys == 0 { continue }
+        let found: Option<M34> = .None
+        for q in s.systems { if q.id == s.systems[i].on_sys { for e in q.emitters { for b in e.bits { if b.id == s.systems[i].on_bit { found = .Some(b.basis.rigid(b.origin.add(b.pos))) } } } } }
+        match found { .Some(m) => s.systems[i].root = m.then_local(s.systems[i].local), .None => { s.systems[i].on_sys = 0; s.systems[i].ending = true } }
+    }
+    let kids: Vec<Kid> = []
+    let steps: u64 = if dt > 0.034 { 2 } else { 1 }
+    for q in mut s.systems {
+        if q.bone >= 0 && q.bone.to_u64() < s.world.len() { q.root = s.world[q.bone.to_u64()].then_local(q.local) }
+        if q.trip > 0.0 { q.root = flown(q).then_local(q.local); if q.age >= q.trip { q.ending = true } }
+        if q.aim >= 0 && q.aim.to_u64() < s.world.len() { q.target = s.world[q.aim.to_u64()] }
+        if q.tag == 1 && s.time > q.until { q.ending = true }
+        for _i in 0..steps { q.step(dt / steps.to_f32(), mut s.rand, mut kids) }
+    }
+    for k in kids {
+        let bone: i32 = -1
+        if k.bone != 0 { if s.model is .Some(m) { if m.joint(k.bone) is .Some(i) { bone = i.to_i32() } } }
+        let root = if bone >= 0 && bone.to_u64() < s.world.len() { s.world[bone.to_u64()] } else { k.root }
+        s.launch(s.keys.lookup(k.hash) ?? k.hash, root, bone, 1, 1000000.0, k.depth, if bone >= 0 { 0 } else { k.sys }, k.bit)
+    }
+    s.systems.retain { q => !q.done() }
+    if s.solo >= 0 && s.systems.len() == 0 && s.playing { if s.repeat { s.replay() } else { s.solo = -1 } }
+    s.dirty = true
+}
+fn Scene.replay(mut s: Scene) needs { Win } {
+    if s.solo < 0 { return }
+    let e = s.effects[s.solo.to_u64()].hash
+    let b = s.effects[s.solo.to_u64()].bone
+    let to = s.effects[s.solo.to_u64()].aim
+    s.spawn(e, b, to, 2, 1000000.0)
+}
+/// Plays one effect by itself, over and over; the same index again stops it.
+pub fn Scene.solo_effect(mut s: Scene, i: i32) needs { Win } {
+    s.systems.clear()
+    if s.solo == i || i < 0 { s.solo = -1; s.start(); s.settle(); s.dirty = true; return }
+    s.solo = i
+    s.playing = true
+    s.replay()
+}
+/// Jumps to a moment, replaying the effects that lead up to it.
+pub fn Scene.seek(mut s: Scene, t: f32) needs { Win } {
+    let to = std.f32.clamp(t, 0.0, s.length())
+    let keep = s.speed
+    s.speed = 1.0
+    if s.solo < 0 { s.systems.clear(); s.start(); s.settle() }
+    s.time = if s.acts.len() > 0 { 0.0 } else { (to - 2.0).max(0.0) }
+    if s.time == 0.0 { s.pose(); s.cues(-1.0, 0.0) }
+    while s.time + 0.0334 < to { s.advance(0.0333) }
+    s.time = to
+    s.pose()
+    s.speed = keep
+    s.dirty = true
+}
+
+/// Draws the model and effects. `v` and `draws` are scratch space kept between frames.
+pub fn Scene.draw(s: Scene, eye: Eye, view: [f32], mut v: Vec<f32>, mut draws: Vec<Draw>) needs { Win } {
+    Win.bones(s.rows)
+    let c: Vec<f32> = Vec.with_capacity(68)
+    if s.model is .Some(m) {
+        Win.shine(s.shine.0, s.shine.1, s.shine_c)
+        for i in s.order {
+            let p = m.parts[i.to_u64()]
+            if !s.shown(p) { continue }
+            let t = s.swapped(p)
+            if p.mat < 0 || t != 0 { Win.model(m.vb, m.stride, m.ib, p.first, p.count, p.base, if t != 0 { t } else { p.tex }, p.gloss); continue }
+            let q = s.mats[p.mat.to_u64()]
+            if q.real is .Some(r) { r.draw(m, p, s.clock, eye, view, mut c); continue }
+            q.constants(s.clock, mut c)
+            Win.mat([m.vb, m.stride, m.ib, p.first, p.count, p.base, q.tex[0], q.tex[1], q.tex[2], q.tex[3], q.tex[4], q.tex[5], q.tex[6], q.tex[7], q.tex[8], q.tex[9], q.tex[10], if q.aspect is .Some(_) { 1 } else { 0 }], c)
+        }
+    }
+    if s.floor { Win.grid() }
+    // Glow goes on before the particles, as in the game.
+    Win.bloom()
+    if !s.show_fx && s.solo < 0 { return }
+    v.clear()
+    draws.clear()
+    for i in 0..s.systems.len() { s.systems[i].build(i.to_u32(), eye, mut v, mut draws) }
+    if draws.len() == 0 { return }
+    Win.quads(v)
+    draws.sort_by { a, b => if a.pass < b.pass { .Less } else if a.pass > b.pass { .Greater } else { .Equal } }
+    for w in draws {
+        let e = s.systems[w.sys.to_u64()].emitters[w.em.to_u64()]
+        c.clear()
+        let age = s.systems[w.sys.to_u64()].age
+        // Layers without a picture are leftovers or only carry children; the game shows nothing for them.
+        if e.tex[0] == 0 && e.bend == 0.0 { continue }
+        let bit = if w.bit.to_u64() < e.bits.len() { e.bits[w.bit.to_u64()] } else { continue }
+        let u = bit.age / bit.life
+        let mat = IDENTITY
+        if e.shape == .Solid {
+            let f = e.frame_of(bit, u)
+            if e.face != 0 { f = toward(f, eye, e.face).then_local(euler(bit.rot)) }
+            let z = e.size_of(bit, u)
+            mat = from_axes(f.axis_x().scale(z.x), f.axis_y().scale(z.y), f.axis_z().scale(z.z), f.origin())
+        }
+        push4(mut c, mat.a)
+        push4(mut c, mat.b)
+        push4(mut c, mat.c)
+        push4(mut c, e.color_of(bit, u))
+        let dx = if e.div.x != 0.0 { e.div.x } else { 1.0 }
+        let dy = if e.div.y != 0.0 { e.div.y } else { 1.0 }
+        let sl = e.slide(bit, age)
+        push4(mut c, v4(e.flip.x * e.uv_scale.x / dx, e.flip.y * e.uv_scale.y / dy, sl.x, sl.y))
+        push4(mut c, v4(e.flip_b.x * e.uv_scale_b.x / (if e.div_b.x != 0.0 { e.div_b.x } else { 1.0 }), e.flip_b.y * e.uv_scale_b.y / (if e.div_b.y != 0.0 { e.div_b.y } else { 1.0 }), sl.z, sl.w))
+        push4(mut c, v4(e.flip.x * e.uv_scale.x / dx, e.flip.y * e.uv_scale.y / dy, 0.0, 0.0))
+        push4(mut c, v4(look_at(e.look[0], u, bit) * e.look_scale.x + e.look_off.x, look_at(e.look[1], 0.0, bit) * e.look_scale.y + e.look_off.y, e.erosion_of(bit, u), bit.turn * 0.017_453_29))
+        push4(mut c, v4(on(e.tex[1]), if e.erode_on { on(e.tex[2]) } else { 0.0 }, on(e.tex[3]), if e.bend == 0.0 { on(e.tex[4]) } else { 0.0 }))
+        push4(mut c, e.cut)
+        push4(mut c, e.mixer)
+        let kind: f32 = match e.blend { 0 => 0.0, 1 | 3 | 6 | 7 | 8 => 1.0, _ => 2.0 }
+        push4(mut c, v4((bit.pal + e.pal_v.at(u).x + 0.5) / e.pal_count, e.lift, if e.bend != 0.0 { 1.0 } else { kind }, e.uv_mode))
+        push4(mut c, if e.shape == .Solid || e.shape == .Body { e.rim } else { v4(0.0, 0.0, 0.0, 0.0) })
+        push4(mut c, v4(bit.turn_b * 0.017_453_29, e.bend, e.soft.x, e.soft.y))
+        push4(mut c, e.pal_mix)
+        push4(mut c, v4(e.shine.x, e.shine.y, e.shine.z, if e.shape == .Solid || e.shape == .Body { on(e.cube) } else { 0.0 }))
+        push4(mut c, v4(e.shine2.x, e.shine2.y, e.shine2.z, e.pal_u.at(u).x))
+        let blend: u32 = if e.bend != 0.0 { 0 } else { match e.blend { 1 | 3 | 7 => 1, 2 => 3, 6 => 4, 8 => 5, _ => 2 } }
+        let depth: u32 = if e.blend == 3 { 0 } else { 1 }
+        let raster: u32 = (if e.bias { 2 } else { 0 }) + (if e.shape == .Solid && e.cull { 1 } else { 0 })
+        if e.shape == .Solid && e.rig >= 0 {
+            let g = s.rigs[e.rig.to_u64()]
+            let bones: Vec<M34> = []
+            let rows: Vec<f32> = []
+            pose(g.model, g.clip, if g.clip.length > 0.0 { std.f32.rem_euclid(bit.age, g.clip.length) } else { 0.0 }, [], mat, mut bones, mut rows)
+            Win.bones(rows)
+            for p in g.model.parts { if e.parts.len() == 0 || e.parts.contains(p.hash) { Win.fx([2, g.model.vb, g.model.stride, g.model.ib, p.first, p.count, e.tex[0], e.tex[1], e.tex[2], e.tex[3], e.tex[4], e.addr[0], e.addr[1], e.addr[2], blend, depth, raster, p.base, e.stencil, e.stencil_ref, e.cube], c) } }
+            Win.bones(s.rows)
+            continue
+        }
+        if e.shape == .Body {
+            let .Some(m) = s.model else { continue }
+            for p in m.parts {
+                let pick = if e.parts.len() > 0 { e.parts.contains(p.hash) } else { s.shown(p) }
+                // A layer standing in for a part the skin hides is that part's only surface, so it hides what is behind it.
+                let solid = e.blend == 1 && e.parts.len() > 0 && !s.shown(p)
+                if pick { Win.fx([2, m.vb, m.stride, m.ib, p.first, p.count, e.tex[0], e.tex[1], e.tex[2], e.tex[3], e.tex[4], e.addr[0], e.addr[1], e.addr[2], blend, if solid { 0 } else { depth }, 2, p.base, e.stencil, e.stencil_ref, e.cube], c) }
+            }
+        } else if e.shape == .Solid {
+            Win.fx([1, e.solid, 36, e.solid_ib, 0, e.solid_n, e.tex[0], e.tex[1], e.tex[2], e.tex[3], e.tex[4], e.addr[0], e.addr[1], e.addr[2], blend, depth, raster, 0, e.stencil, e.stencil_ref, e.cube], c)
+        } else {
+            Win.fx([0, 0, 64, 0, w.first, w.count, e.tex[0], e.tex[1], e.tex[2], e.tex[3], e.tex[4], e.addr[0], e.addr[1], e.addr[2], blend, depth, raster, 0, e.stencil, e.stencil_ref, e.cube], c)
+        }
+    }
+}
+/// The texture an active effect puts on this part instead of its own, or 0.
+fn Scene.swapped(s: Scene, p: Part) -> u32 {
+    let t: u32 = 0
+    if !s.show_fx { return 0 }
+    for q in s.systems {
+        for w in q.swaps { if w.0 == p.hash { t = w.1 } }
+        for e in q.emitters { if e.bits.len() > 0 { for w in e.swaps { if w.0 == p.hash { t = w.1 } } } }
+    }
+    t
+}
+/// Turns a particle mesh to the camera, sideways only or fully.
+fn toward(m: M34, eye: Eye, how: u32) -> M34 {
+    let z = eye.pos.minus(m.origin())
+    if how == 1 { z.y = 0.0 }
+    let f = z.unit()
+    let x = v3(0.0, 1.0, 0.0).cross(f).unit()
+    from_axes(x, f.cross(x), f, m.origin())
+}
+fn on(t: u32) -> f32 { if t != 0 { 1.0 } else { 0.0 } }

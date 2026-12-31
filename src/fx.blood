@@ -1,0 +1,754 @@
+namespace vitrine
+
+/// A value that may change over time and may be randomised per particle.
+pub struct Curve { base: V4, times: Vec<f32>, vals: Vec<V4>, odds: Vec<Odds>, set: bool }
+pub struct Odds { times: Vec<f32>, vals: Vec<f32> }
+
+fn floats(d: [u8], v: Val) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for x in items(d, v) { out.push(num(d, x, 0.0)) }
+    out
+}
+fn vec_val(d: [u8], v: Val, other: V4) -> V4 {
+    match v.ty {
+        10 => { let f = f32_at(d, v.at); v4(f, f, f, f) }
+        11 => v4(f32_at(d, v.at), f32_at(d, v.at + 4), 0.0, 0.0)
+        12 => { let p = vec3_at(d, v.at); v4(p.x, p.y, p.z, 0.0) }
+        13 => vec4_at(d, v.at)
+        15 => v4(u8_at(d, v.at).to_f32() / 255.0, u8_at(d, v.at + 1).to_f32() / 255.0, u8_at(d, v.at + 2).to_f32() / 255.0, u8_at(d, v.at + 3).to_f32() / 255.0)
+        _ => other
+    }
+}
+pub fn get_vec(d: [u8], st: u64, name: str, other: V4) -> V4 { vec_val(d, get(d, st, name), other) }
+pub fn splat(x: f32) -> V4 { v4(x, x, x, x) }
+
+pub fn curve(d: [u8], st: u64, name: str, other: V4) -> Curve {
+    let v = get(d, st, name)
+    let c = Curve { base: other, times: [], vals: [], odds: [], set: false }
+    let at = sub(d, v)
+    if at == 0 {
+        if v.ty >= 10 && v.ty <= 15 { c.base = vec_val(d, v, other); c.set = true }
+        return c
+    }
+    c.set = true
+    // An empty value struct means zero in the game's own schema.
+    c.base = get_vec(d, at, "constantValue", ZERO4)
+    let dy = get_sub(d, at, "dynamics")
+    if dy != 0 {
+        c.times = floats(d, get(d, dy, "times"))
+        for x in items(d, get(d, dy, "values")) { c.vals.push(vec_val(d, x, ZERO4)) }
+        for x in items(d, get(d, dy, "probabilityTables")) {
+            let p = sub(d, x)
+            c.odds.push(Odds { times: floats(d, get(d, p, "keyTimes")), vals: floats(d, get(d, p, "keyValues")) })
+        }
+        if c.vals.len() == 0 || c.vals.len() != c.times.len() { c.vals.clear(); c.times.clear() }
+    }
+    c
+}
+const ZERO4: V4 = V4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+
+pub fn Curve.at(c: Curve, t: f32) -> V4 {
+    let n = c.vals.len()
+    if n == 0 { return c.base }
+    if t <= c.times[0] || n == 1 { return c.vals[0] }
+    for i in 1..n {
+        if t < c.times[i] {
+            let w = c.times[i] - c.times[i - 1]
+            return c.vals[i - 1].mix(c.vals[i], if w > 0.0 { (t - c.times[i - 1]) / w } else { 1.0 })
+        }
+    }
+    c.vals[n - 1]
+}
+fn Odds.pick(o: Odds, r: f32) -> f32 {
+    let n = o.vals.len()
+    if n == 0 || o.times.len() != n { return 1.0 }
+    if r <= o.times[0] { return o.vals[0] }
+    for i in 1..n {
+        if r < o.times[i] {
+            let w = o.times[i] - o.times[i - 1]
+            return o.vals[i - 1] + (o.vals[i] - o.vals[i - 1]) * (if w > 0.0 { (r - o.times[i - 1]) / w } else { 1.0 })
+        }
+    }
+    o.vals[n - 1]
+}
+/// The value for a new particle: the curve scaled by one random draw per component.
+pub fn Curve.roll(c: Curve, t: f32, mut r: Rand) -> V4 {
+    let v = c.at(t)
+    let n = c.odds.len()
+    if n == 0 { return v }
+    if n > 0 { v.x *= c.odds[0].pick(r.next()) }
+    if n > 1 { v.y *= c.odds[1].pick(r.next()) }
+    if n > 2 { v.z *= c.odds[2].pick(r.next()) }
+    if n > 3 { v.w *= c.odds[3].pick(r.next()) }
+    if n == 1 { v.y = v.x; v.z = v.x; v.w = v.x }
+    v
+}
+
+@derive(Copy, Eq)
+pub enum Shape { Billboard, Quad, Ray, Beam, Trail, Solid, Body, Ground, Skip }
+
+@derive(Copy)
+pub struct Bit {
+    age: f32
+    life: f32
+    pos: V3
+    origin: V3
+    basis: M34
+    vel: V3
+    acc: V3
+    drag: V3
+    rot: V3
+    spin: V3
+    orbit: V3
+    size: V3
+    color: V4
+    uv: V4
+    scroll: V4
+    turn: f32
+    turn_rate: f32
+    frame: f32
+    frame_rate: f32
+    rand: f32
+    id: u32
+    turn_b: f32
+    turn_b_rate: f32
+    spin_up: V3
+    /// Age at which the system let go of the particle, or -1.
+    freed: f32
+    weight: f32
+    pal: f32
+}
+
+@derive(Copy)
+pub struct Mark { pos: V3, side: V3, age: f32, along: f32 }
+
+pub struct Emitter {
+    name: str
+    shape: Shape
+    pass: f32
+    order: u32
+    blend: u32
+    tex: [u32; 5]
+    addr: [u32; 3]
+    solid: u32
+    solid_n: u32
+    solid_ib: u32
+    parts: Vec<u32>
+    rate: Curve
+    life: Curve
+    span: f32
+    delay: f32
+    period: f32
+    active: f32
+    single: bool
+    local: bool
+    face_local: bool
+    directed: bool
+    uniform: bool
+    cull: bool
+    flip: V3
+    birth_color: Curve
+    color: Curve
+    birth_size: Curve
+    size: Curve
+    birth_rot: Curve
+    rot: Curve
+    spin: Curve
+    birth_vel: Curve
+    birth_acc: Curve
+    world_acc: Curve
+    drag: Curve
+    orbit: Curve
+    place: Curve
+    offset: Curve
+    turns: Vec<(Curve, V3)>
+    volume: u32
+    volume_size: V3
+    volume_solid: bool
+    uv_off: Curve
+    uv_scroll: Curve
+    uv_turn: Curve
+    uv_off_b: Curve
+    uv_scroll_b: Curve
+    uv_scale: V4
+    div: V4
+    div_b: V4
+    frames: f32
+    start_frame: f32
+    random_frame: bool
+    frame_rate: Curve
+    bind: Curve
+    erode: Curve
+    erode_on: bool
+    mixer: V4
+    cut: V4
+    look: [i32; 2]
+    look_scale: V4
+    look_off: V4
+    pal_sel: Curve
+    pal_count: f32
+    rim: V4
+    /// Child effect and the bone it starts on, 0 for the particle itself.
+    children: Vec<(u32, u32)>
+    child_odds: Curve
+    child_on_death: bool
+    linger: f32
+    linger_color: Curve
+    linger_size: Curve
+    linger_vel: Curve
+    linger_erode: Curve
+    uv_life: Curve
+    uv_life_b: Curve
+    turn: Curve
+    turn_life: Curve
+    turn_b: Curve
+    turn_b_rate: Curve
+    turn_b_life: Curve
+    uv_scale_b: V4
+    uv_emit: V4
+    uv_emit_b: V4
+    clamp_a: bool
+    clamp_b: bool
+    flip_b: V3
+    center: V4
+    center_b: V4
+    vel_life: Curve
+    acc_life: Curve
+    drag_life: Curve
+    spin_up: Curve
+    fields: Vec<Field>
+    stretch: f32
+    stretch_min: f32
+    by_speed: V4
+    post: V3
+    odds: f32
+    shift: V3
+    gain: V4
+    soft: V4
+    bend: f32
+    stencil: u32
+    stencil_ref: u32
+    bias: bool
+    face: u32
+    /// Moves only the depth, to sit in front of or behind other things.
+    lift: f32
+    pal_mix: V4
+    pal_u: Curve
+    pal_v: Curve
+    shine: V4
+    shine2: V4
+    cube: u32
+    surface: Vec<V3>
+    surface_size: f32
+    rig: i32
+    swaps: Vec<(u32, u32)>
+    beam_from: V3
+    /// Offset at the target end, and the texture length along the beam.
+    beam_end: V3
+    beam_tile: Curve
+    uv_mode: f32
+    tiling: f32
+    width_mode: bool
+    push: V3
+    beam_to: V3
+    bits: Vec<Bit>
+    marks: Vec<Mark>
+    debt: f32
+    fired: bool
+}
+
+/// A force acting on an emitter's particles.
+@derive(Copy, Eq)
+pub enum Force { Noise, Drag, Attract, Orbit }
+pub struct Field { kind: Force, place: V3, radius: f32, power: Curve, rate: f32, axis: V3 }
+
+/// A child effect waiting to start: at a place, or on a bone, tied to the particle that made it.
+@derive(Copy)
+pub struct Kid { hash: u32, bone: u32, root: M34, depth: u32, sys: u32, bit: u32 }
+
+pub struct System {
+    hash: u32
+    id: u32
+    /// The particle this system rides on, 0 when free.
+    on_sys: u32
+    on_bit: u32
+    local: M34
+    /// Where beams end: a second bone, -2 for a fixed spot, or -1 when there is none.
+    aim: i32
+    /// Flight of a missile: seconds, both ends and gravity; no flight when `trip` is 0.
+    trip: f32
+    start: V3
+    goal: V3
+    rise: f32
+    target: M34
+    last: V3
+    speed: f32
+    swaps: Vec<(u32, u32)>
+    emitters: Vec<Emitter>
+    root: M34
+    bone: i32
+    age: f32
+    ending: bool
+    /// Started by the animation, so it stops when the animation does.
+    tag: u32
+    until: f32
+    depth: u32
+}
+
+/// Everything the renderer needs to build one emitter, resolved from property data.
+pub fn read_emitter(d: [u8], st: u64, order: u32) -> Emitter {
+    let prim = get(d, st, "primitive")
+    let cls = sub_class(d, prim)
+    let pr = sub(d, prim)
+    let shape: Shape = if cls == 0 || cls == key("VfxPrimitiveCameraUnitQuad") { .Billboard }
+        else if cls == key("VfxPrimitiveArbitraryQuad") { .Quad }
+        else if cls == key("VfxPrimitiveMesh") { .Solid }
+        else if cls == key("VfxPrimitiveAttachedMesh") { .Body }
+        else if cls == key("VfxPrimitiveRay") { .Ray }
+        else if cls == key("VfxPrimitiveBeam") || cls == key("VfxPrimitiveCameraSegmentBeam") { .Beam }
+        else if cls == key("VfxPrimitiveCameraTrail") || cls == key("VfxPrimitiveArbitraryTrail") { .Trail }
+        else if cls == key("VfxPrimitivePlanarProjection") { .Ground }
+        else { .Skip }
+    if flag(d, st, "disabled") { shape = .Skip }
+    let di = get_sub(d, st, "distortionDefinition")
+    let mu = get_sub(d, st, "textureMult")
+    let er = get_sub(d, st, "alphaErosionDefinition")
+    let pa = get_sub(d, st, "paletteDefinition")
+    let rf = get_sub(d, st, "reflectionDefinition")
+    let spawn = get(d, st, "SpawnShape")
+    let sp = sub(d, spawn)
+    let sc = sub_class(d, spawn)
+    let turns: Vec<(Curve, V3)> = []
+    let axes = items(d, get(d, sp, "emitRotationAxes"))
+    let angles = items(d, get(d, sp, "emitRotationAngles"))
+    for i in 0..angles.len() {
+        if i >= axes.len() { break }
+        turns.push((value_curve(d, angles[i]), vec_val(d, axes[i], v4(0.0, 1.0, 0.0, 0.0)).xyz()))
+    }
+    let trail = get_sub(d, pr, "mTrail")
+    let beam = get_sub(d, pr, "mBeam")
+    let tile = curve(d, if trail != 0 { trail } else { beam }, "mBirthTilingSize", splat(0.0))
+    let parts: Vec<u32> = []
+    let mesh = get_sub(d, pr, "mMesh")
+    for x in items(d, get(d, mesh, "mSubmeshesToDraw")) { parts.push(hash32(d, x)) }
+    for x in items(d, get(d, mesh, "mSubmeshesToDrawAlways")) { if parts.len() > 0 { parts.push(hash32(d, x)) } }
+    let children: Vec<(u32, u32)> = []
+    let kids = get_sub(d, st, "childParticleSetDefinition")
+    let bones = items(d, get(d, kids, "boneToSpawnAt"))
+    for x in items(d, get(d, kids, "childrenIdentifiers")) {
+        let h = hash32(d, get(d, sub(d, x), "effectKey"))
+        let i = children.len()
+        if h != 0 { children.push((h, if i < bones.len() { key(text(d, bones[i])) } else { 0 })) }
+    }
+    let li = get_sub(d, st, "Linger")
+    let fc = get_sub(d, st, "fieldCollectionDefinition")
+    let fields: Vec<Field> = []
+    let up = v4(0.0, 1.0, 0.0, 0.0)
+    for x in items(d, get(d, fc, "fieldNoiseDefinitions")) { let f = sub(d, x); fields.push(Field { kind: .Noise, place: curve(d, f, "Position", ZERO4).at(0.0).xyz(), radius: curve(d, f, "radius", ZERO4).at(0.0).x, power: curve(d, f, "velocityDelta", ZERO4), rate: curve(d, f, "frequency", ZERO4).at(0.0).x, axis: get_vec(d, f, "axisFraction", splat(1.0)).xyz() }) }
+    for x in items(d, get(d, fc, "fieldDragDefinitions")) { let f = sub(d, x); fields.push(Field { kind: .Drag, place: curve(d, f, "Position", ZERO4).at(0.0).xyz(), radius: curve(d, f, "radius", ZERO4).at(0.0).x, power: curve(d, f, "strength", ZERO4), rate: 0.0, axis: ONE }) }
+    for x in items(d, get(d, fc, "fieldAttractionDefinitions")) { let f = sub(d, x); fields.push(Field { kind: .Attract, place: curve(d, f, "Position", ZERO4).at(0.0).xyz(), radius: curve(d, f, "radius", ZERO4).at(0.0).x, power: curve(d, f, "acceleration", ZERO4), rate: 0.0, axis: ONE }) }
+    for x in items(d, get(d, fc, "fieldOrbitalDefinitions")) { let f = sub(d, x); if !(get(d, f, "Direction").ty == 255) { fields.push(Field { kind: .Orbit, place: ZERO, radius: 1.0e9, power: curve(d, f, "none", ZERO4), rate: 0.0, axis: curve(d, f, "Direction", up).at(0.0).xyz() }) } }
+    let ls = get_sub(d, st, "LegacySimple")
+    let so = get_sub(d, st, "softParticleParams")
+    let stencil = get_num(d, st, "stencilMode", 0.0).to_u32()
+    let ref_id = hash32(d, get(d, st, "StencilReferenceId"))
+    let push = ZERO
+    for x in items(d, get(d, get_sub(d, st, "fieldCollectionDefinition"), "fieldAccelerationDefinitions")) { push = push.add(curve(d, sub(d, x), "acceleration", ZERO4).at(0.0).xyz()) }
+    let blend = get_num(d, st, "blendMode", 0.0).to_u32()
+    let volume: u32 = if sc == key("VfxShapeBox") { 1 } else if sc == key("VfxShapeCylinder") { 2 } else if sc == key("VfxShapeSphere") { 3 } else { 0 }
+    let size = if volume == 1 { get_vec(d, sp, "Size", ZERO4).xyz() } else { v3(get_num(d, sp, "radius", 0.0), get_num(d, sp, "height", 0.0), 0.0) }
+    let offset = curve(d, sp, "emitOffset", ZERO4)
+    Emitter {
+        name: text(d, get(d, st, "emitterName")), shape, pass: get_num(d, st, "pass", 0.0), order, blend, tex: [0, 0, 0, 0, 0]
+        addr: [get_num(d, st, "texAddressModeBase", 0.0).to_u32() & 3, get_num(d, mu, "texAddressModeMult", 0.0).to_u32() & 3, get_num(d, er, "erosionMapAddressMode", 0.0).to_u32() & 3]
+        solid: 0, solid_n: 0, solid_ib: 0, parts: move parts
+        rate: curve(d, st, "rate", splat(1.0)), life: curve(d, st, "particleLifetime", splat(1.0))
+        span: get_num(d, st, "lifetime", -1.0), delay: get_num(d, st, "timeBeforeFirstEmission", 0.0)
+        period: get_num(d, st, "period", 0.0), active: get_num(d, st, "timeActiveDuringPeriod", 0.0)
+        single: flag(d, st, "isSingleParticle"), local: get_num(d, st, "isLocalOrientation", 1.0) != 0.0, face_local: flag(d, st, "particleIsLocalOrientation")
+        directed: flag(d, st, "isDirectionOriented"), uniform: flag(d, st, "isUniformScale") || ls != 0, cull: !flag(d, st, "disableBackfaceCull")
+        flip: v3(if flag(d, st, "TextureFlipU") { -1.0 } else { 1.0 }, if flag(d, st, "TextureFlipV") { -1.0 } else { 1.0 }, 0.0)
+        birth_color: curve(d, st, "birthColor", WHITE), color: curve(d, st, "Color", WHITE)
+        birth_size: either(d, st, "birthScale0", ls, "birthScale", splat(1.0)), size: either(d, st, "scale0", ls, "scale", splat(1.0))
+        birth_rot: either(d, st, "birthRotation0", ls, "birthRotation", ZERO4), rot: either(d, st, "rotation0", ls, "rotation", ZERO4), spin: either(d, st, "birthRotationalVelocity0", ls, "birthRotationalVelocity", ZERO4)
+        birth_vel: curve(d, st, "birthVelocity", ZERO4), birth_acc: curve(d, st, "birthAcceleration", ZERO4), world_acc: curve(d, st, "worldAcceleration", ZERO4)
+        drag: curve(d, st, "birthDrag", ZERO4), orbit: curve(d, st, "birthOrbitalVelocity", ZERO4)
+        place: curve(d, st, "EmitterPosition", ZERO4), offset: move offset, turns: move turns
+        volume, volume_size: size, volume_solid: get_num(d, sp, "flags", 0.0) == 0.0
+        uv_off: curve(d, st, "birthUVOffset", ZERO4), uv_scroll: curve(d, st, "birthUvScrollRate", ZERO4), uv_turn: curve(d, st, "birthUvRotateRate", ZERO4)
+        uv_off_b: curve(d, mu, "birthUVOffsetMult", ZERO4), uv_scroll_b: curve(d, mu, "birthUvScrollRateMult", ZERO4)
+        uv_scale: curve(d, st, "uvScale", splat(1.0)).at(0.0), div: get_vec(d, st, "texDiv", splat(1.0)), div_b: get_vec(d, mu, "texDivMult", splat(1.0))
+        frames: get_num(d, st, "numFrames", 1.0), start_frame: get_num(d, st, "startFrame", 0.0), random_frame: flag(d, st, "isRandomStartFrame")
+        frame_rate: curve(d, st, "birthFrameRate", splat(get_num(d, st, "frameRate", 0.0))), bind: curve(d, st, "bindWeight", ZERO4)
+        erode: curve(d, er, "erosionDriveCurve", ZERO4), erode_on: er != 0, mixer: curve(d, er, "erosionMapChannelMixer", v4(1.0, 0.0, 0.0, 0.0)).at(0.0)
+        cut: v4(get_num(d, st, "alphaRef", 5.0) / 255.0, get_num(d, er, "erosionFeatherIn", 0.1), get_num(d, er, "erosionFeatherOut", 0.1), get_num(d, er, "erosionSliceWidth", 2.0))
+        look: [get_num(d, st, "colorLookUpTypeX", -1.0).to_i32(), get_num(d, st, "colorLookUpTypeY", -1.0).to_i32()]
+        look_scale: get_vec(d, st, "colorLookUpScales", splat(1.0)), look_off: get_vec(d, st, "colorLookUpOffsets", ZERO4)
+        pal_sel: curve(d, pa, "paletteSelector", ZERO4), pal_count: get_num(d, pa, "paletteCount", 1.0).max(1.0)
+        rim: if rf == 0 { ZERO4 } else { let c = get_vec(d, rf, "fresnelColor", ZERO4); v4(c.x, c.y, c.z, get_num(d, rf, "fresnel", 0.0)) }
+        children: move children, child_odds: curve(d, kids, "childrenProbability", splat(1.0)), child_on_death: flag(d, kids, "childEmitOnDeath")
+        linger: get_num(d, st, "particleLinger", -1.0)
+        linger_color: when(flag(d, li, "UseSeparateLingerColor"), d, li, "SeparateLingerColor", WHITE), linger_vel: when(flag(d, li, "UseKeyedLingerVelocity"), d, li, "KeyedLingerVelocity", ZERO4), linger_size: when(flag(d, li, "UseLingerScale"), d, li, "LingerScale", splat(1.0)), linger_erode: when(flag(d, er, "UseLingerErosionDriveCurve"), d, er, "LingerErosionDriveCurve", ZERO4)
+        uv_life: curve(d, st, "particleUVScrollRate", ZERO4), uv_life_b: curve(d, mu, "ParticleIntegratedUvScrollMult", ZERO4)
+        turn: curve(d, st, "uvRotation", ZERO4), turn_life: curve(d, st, "particleUVRotateRate", ZERO4)
+        turn_b: curve(d, mu, "UvRotationMult", ZERO4), turn_b_rate: curve(d, mu, "birthUvRotateRateMult", ZERO4), turn_b_life: curve(d, mu, "ParticleIntegratedUvRotateMult", ZERO4)
+        uv_scale_b: curve(d, mu, "uvScaleMult", splat(1.0)).at(0.0), uv_emit: get_vec(d, st, "emitterUvScrollRate", ZERO4), uv_emit_b: get_vec(d, mu, "emitterUvScrollRateMult", ZERO4)
+        clamp_a: flag(d, st, "uvScrollClamp"), clamp_b: flag(d, mu, "uvScrollClampMult")
+        flip_b: v3(if flag(d, mu, "TextureMultFlipU") || flag(d, mu, "TextureMultFilpU") { -1.0 } else { 1.0 }, if flag(d, mu, "TextureMultFilpV") { -1.0 } else { 1.0 }, 0.0)
+        center: get_vec(d, st, "uvTransformCenter", splat(0.5)), center_b: get_vec(d, mu, "uvTransformCenterMult", splat(0.5))
+        vel_life: curve(d, st, "velocity", ZERO4), acc_life: curve(d, st, "acceleration", ZERO4), drag_life: curve(d, st, "drag", ZERO4), spin_up: curve(d, st, "birthRotationalAcceleration", ZERO4)
+        fields: move fields, stretch: get_num(d, st, "directionVelocityScale", 0.0), stretch_min: get_num(d, st, "directionVelocityMinScale", 1.0)
+        by_speed: v4(curve(d, st, "rateByVelocityFunction", ZERO4).at(0.0).x, curve(d, st, "rateByVelocityFunction", ZERO4).at(0.0).y, get_num(d, st, "MaximumRateByVelocity", 200.0), 0.0)
+        post: if flag(d, st, "hasPostRotateOrientation") { get_vec(d, st, "postRotateOrientationAxis", ZERO4).xyz().add(get_vec(d, st, "rotationOverride", ZERO4).xyz()) } else { get_vec(d, st, "rotationOverride", ZERO4).xyz() }
+        odds: 1.0 - get_num(d, st, "ChanceToNotExist", 0.0), shift: get_vec(d, st, "translationOverride", ZERO4).xyz(), gain: get_vec(d, st, "modulationFactor", splat(1.0))
+        soft: v4(get_num(d, so, "deltaIn", 0.0), get_num(d, so, "beginIn", 0.0), 0.0, 0.0), bend: if di != 0 { get_num(d, di, "distortion", 0.0) } else { 0.0 }
+        stencil, stencil_ref: if ref_id != 0 { ref_id % 251 + 4 } else { get_num(d, st, "stencilRef", 0.0).to_u32() }
+        bias: get(d, st, "depthBiasFactors").ty == 11, lift: num(d, field(d, st, 0xcb13_aff1), 0.0), face: (if flag(d, pr, "AlignYawToCamera") { 1 } else { 0 }) + (if flag(d, pr, "AlignPitchToCamera") { 2 } else { 0 })
+        pal_mix: curve(d, pa, "palleteSrcMixColor", v4(1.0, 0.0, 0.0, 0.0)).at(0.0), pal_u: curve(d, pa, "PaletteUAnimationCurve", ZERO4), pal_v: curve(d, pa, "PaletteVAnimationCurve", ZERO4)
+        shine: get_vec(d, rf, "reflectionFresnelColor", ZERO4), shine2: v4(get_num(d, rf, "reflectionOpacityDirect", 0.0), get_num(d, rf, "reflectionOpacityGlancing", 1.0), get_num(d, rf, "reflectionFresnel", 1.0), 0.0), cube: 0
+        surface: [], surface_size: get_num(d, st, "emissionMeshScale", 1.0), rig: -1, swaps: [], beam_end: get_vec(d, beam, "mLocalSpaceTargetOffset", ZERO4).xyz(), beam_tile: curve(d, beam, "mBirthTilingSize", ZERO4), uv_mode: get_num(d, st, "uvMode", 0.0), beam_from: get_vec(d, beam, "mLocalSpaceSourceOffset", ZERO4).xyz()
+        tiling: if trail != 0 { tile.at(0.0).x } else { tile.at(0.0).y }, width_mode: cls == key("VfxPrimitiveArbitraryTrail"), push
+        beam_to: get_vec(d, beam, "mLocalSpaceTargetOffset", v4(0.0, 0.0, 500.0, 0.0)).xyz()
+        bits: [], marks: [], debt: 0.0, fired: false
+    }
+}
+fn either(d: [u8], a: u64, name: str, b: u64, old: str, other: V4) -> Curve {
+    if get(d, a, name).ty == 255 && b != 0 { curve(d, b, old, other) } else { curve(d, a, name, other) }
+}
+/// A curve that only counts when its switch is on.
+fn when(use_it: bool, d: [u8], st: u64, name: str, other: V4) -> Curve {
+    if use_it { return curve(d, st, name, other) }
+    Curve { base: other, times: [], vals: [], odds: [], set: false }
+}
+fn value_curve(d: [u8], v: Val) -> Curve {
+    let at = sub(d, v)
+    let c = Curve { base: if at == 0 { splat(num(d, v, 0.0)) } else { get_vec(d, at, "constantValue", ZERO4) }, times: [], vals: [], odds: [], set: true }
+    let dy = get_sub(d, at, "dynamics")
+    if dy != 0 {
+        c.times = floats(d, get(d, dy, "times"))
+        for x in items(d, get(d, dy, "values")) { c.vals.push(vec_val(d, x, ZERO4)) }
+        for x in items(d, get(d, dy, "probabilityTables")) { let p = sub(d, x); c.odds.push(Odds { times: floats(d, get(d, p, "keyTimes")), vals: floats(d, get(d, p, "keyValues")) }) }
+        if c.vals.len() != c.times.len() { c.vals.clear(); c.times.clear() }
+    }
+    c
+}
+
+const MAX_BITS: u64 = 600
+
+fn Emitter.birth(e: Emitter, root: M34, t: f32, mut r: Rand) -> Bit {
+    let basis = if e.local { root.rigid(ZERO) } else { IDENTITY }
+    let off = e.offset.roll(t, mut r).xyz()
+    let vel = e.birth_vel.roll(t, mut r).xyz()
+    let acc = e.birth_acc.roll(t, mut r).xyz()
+    for k in e.turns {
+        let m = about(k.1, k.0.roll(t, mut r).x)
+        off = m.dir(off)
+        vel = m.dir(vel)
+        acc = m.dir(acc)
+    }
+    let s = e.volume_size
+    if e.volume == 1 { off = v3((r.next() - 0.5) * s.x, (r.next() - 0.5) * s.y, (r.next() - 0.5) * s.z) }
+    if e.volume >= 2 {
+        // Round shapes push particles outward: x is the outward axis, y up.
+        let (sn, cs) = std.f32.sin_cos(r.next() * std.f32.TAU)
+        let out = v3(cs, 0.0, sn)
+        let up = v3(0.0, 1.0, 0.0)
+        let k = if e.volume_solid { r.next().sqrt() } else { 1.0 }
+        if e.volume == 3 {
+            let h = r.next() * 2.0 - 1.0
+            out = v3(cs * (1.0 - h * h).sqrt(), h, sn * (1.0 - h * h).sqrt())
+            off = out.scale(s.x * k)
+        } else { off = out.scale(s.x * k).add(up.scale(r.next() * s.y)) }
+        let side = v3(-sn, 0.0, cs)
+        vel = out.scale(vel.x).add(up.scale(vel.y)).add(side.scale(vel.z))
+        acc = out.scale(acc.x).add(up.scale(acc.y)).add(side.scale(acc.z))
+    }
+    if e.surface.len() > 0 { off = e.surface[(r.next() * e.surface.len().to_f32()).to_u64() % e.surface.len()].scale(e.surface_size) }
+    let place = e.place.roll(t, mut r).xyz().add(e.shift)
+    let life = e.life.roll(t, mut r).x
+    let size = e.birth_size.roll(t, mut r).xyz()
+    if e.uniform { size = v3(size.x, size.x, size.x) }
+    let start = e.start_frame + (if e.random_frame { (r.next() * e.frames).floor() } else { 0.0 })
+    let uv = e.uv_off.roll(t, mut r)
+    let ub = e.uv_off_b.roll(t, mut r)
+    let sa = e.uv_scroll.roll(t, mut r)
+    let sb = e.uv_scroll_b.roll(t, mut r)
+    Bit {
+        age: 0.0, life: if life < 0.0 { 1000000.0 } else { life.max(0.01) }
+        pos: basis.dir(off.add(place)), origin: root.origin(), basis, vel: basis.dir(vel), acc: basis.dir(acc.add(e.push)), drag: e.drag.roll(t, mut r).xyz()
+        rot: e.birth_rot.roll(t, mut r).xyz(), spin: e.spin.roll(t, mut r).xyz(), orbit: e.orbit.roll(t, mut r).xyz(), size, color: e.birth_color.roll(t, mut r)
+        uv: v4(uv.x, uv.y, ub.x, ub.y), scroll: v4(sa.x, sa.y, sb.x, sb.y), turn: e.turn.roll(t, mut r).x, id: r.s, turn_b: e.turn_b.roll(t, mut r).x, turn_b_rate: e.turn_b_rate.roll(t, mut r).x, spin_up: e.spin_up.roll(t, mut r).xyz(), freed: -1.0, turn_rate: e.uv_turn.roll(t, mut r).x
+        frame: start, frame_rate: e.frame_rate.roll(t, mut r).x, rand: r.next(), weight: e.bind.at(t).x, pal: e.pal_sel.at(0.0).x
+    }
+}
+
+/// Applies the force fields to one particle.
+fn Emitter.act(e: Emitter, mut b: Bit, u: f32, dt: f32, mut r: Rand) {
+    for f in e.fields {
+        let c = b.basis.dir(f.place)
+        let away = b.pos.minus(c)
+        let far = away.length()
+        if far > f.radius { continue }
+        let p = f.power.at(u).x
+        if f.kind == .Noise { if r.next() < f.rate * dt { b.vel = b.vel.add(v3((r.next() * 2.0 - 1.0) * f.axis.x, (r.next() * 2.0 - 1.0) * f.axis.y, (r.next() * 2.0 - 1.0) * f.axis.z).scale(p)) } }
+        if f.kind == .Drag { b.vel = b.vel.scale((1.0 - p * dt).max(0.0)) }
+        if f.kind == .Attract && far > 1.0 { b.vel = b.vel.minus(away.scale(p * dt / far)) }
+        if f.kind == .Orbit && far > 1.0 { let n = f.axis.unit(); let side = n.cross(away).unit(); if side.length() > 0.5 { let sp = b.vel.length(); let lift = n.scale(b.vel.dot(n)); b.vel = lift.add(side.scale((sp * sp - lift.dot(lift)).max(0.0).sqrt() * (if b.vel.dot(side) < 0.0 { -1.0 } else { 1.0 }))) } }
+    }
+}
+
+/// Moves one system forward. Returns the child effects to start and where.
+pub fn System.step(mut s: System, dt: f32, mut r: Rand, mut kids: Vec<Kid>) {
+    s.age += dt
+    let root = s.root
+    let went = root.origin().minus(s.last).length() / dt.max(0.001)
+    s.speed = if s.age <= dt * 1.5 || went > 20000.0 { 0.0 } else { s.speed * 0.5 + went * 0.5 }
+    s.last = root.origin()
+    for e in mut s.emitters {
+        for i in 0..e.bits.len() {
+            let b = e.bits[i]
+            b.age += dt
+            let u = b.age / b.life
+            // A finished system lets its particles go: they stay for their linger time at most.
+            if s.ending && b.freed < 0.0 { b.freed = b.age; if e.linger >= 0.0 { b.life = b.life.min(b.age + e.linger) } else if b.life > 100000.0 { b.life = b.age } }
+            let a = b.acc.add(e.world_acc.at(u).xyz())
+            if e.acc_life.set { let k = e.acc_life.at(u).xyz(); if e.acc_life.odds.len() > 0 { k = k.times(v3(e.acc_life.odds[0].pick(b.rand), if e.acc_life.odds.len() > 1 { e.acc_life.odds[1].pick((b.rand * 7.13).fract()) } else { 1.0 }, if e.acc_life.odds.len() > 2 { e.acc_life.odds[2].pick((b.rand * 3.71).fract()) } else { 1.0 })) }; a = a.add(b.basis.dir(k)) }
+            b.vel = b.vel.add(a.scale(dt))
+            e.act(mut b, u, dt, mut r)
+            if e.drag_life.set { let k = e.drag_life.at(u).xyz(); b.vel = v3(b.vel.x * (1.0 - k.x * dt).max(0.0), b.vel.y * (1.0 - k.y * dt).max(0.0), b.vel.z * (1.0 - k.z * dt).max(0.0)) }
+            b.vel = v3(b.vel.x * (1.0 - b.drag.x * dt).max(0.0), b.vel.y * (1.0 - b.drag.y * dt).max(0.0), b.vel.z * (1.0 - b.drag.z * dt).max(0.0))
+            b.pos = b.pos.add(b.vel.scale(dt))
+            if e.vel_life.set { b.pos = b.pos.add(b.basis.dir(e.vel_life.at(u).xyz()).scale(dt)) }
+            if b.freed >= 0.0 && e.linger_vel.set { b.pos = b.pos.add(b.basis.dir(e.linger_vel.at(e.let_go(b)).xyz()).scale(dt)) }
+            b.spin = b.spin.add(b.spin_up.scale(dt))
+            if e.uv_life.set { let k = e.uv_life.at(u); b.uv.x += k.x * dt; b.uv.y += k.y * dt }
+            if e.uv_life_b.set { let k = e.uv_life_b.at(u); b.uv.z += k.x * dt; b.uv.w += k.y * dt }
+            b.turn_b += (b.turn_b_rate + e.turn_b_life.at(u).x) * dt
+            if b.orbit.dot(b.orbit) > 0.0 { b.pos = euler(b.orbit.scale(dt * 57.29578)).dir(b.pos) }
+            // The curve is a turning speed in radians, on top of the one it was born with in degrees.
+            b.rot = b.rot.add(b.spin.scale(dt)).add(e.rot.at(u).xyz().scale(dt * 57.29578))
+            b.uv = v4(b.uv.x + b.scroll.x * dt, b.uv.y + b.scroll.y * dt, b.uv.z + b.scroll.z * dt, b.uv.w + b.scroll.w * dt)
+            b.turn += (b.turn_rate + e.turn_life.at(u).x) * dt
+            b.frame += b.frame_rate * dt
+            b.origin = b.origin.mix(root.origin(), if b.weight >= 1.0 { 1.0 } else { 0.0 })
+            if e.shape == .Body || (b.weight >= 1.0 && e.local) { b.basis = root.rigid(ZERO) }
+            e.bits[i] = b
+        }
+        if e.child_on_death && s.depth < 3 { for b in e.bits { if b.age >= b.life && kids.len() < 64 { for k in e.children { kids.push(Kid { hash: k.0, bone: k.1, root: b.basis.rigid(b.origin.add(b.pos)), depth: s.depth + 1, sys: 0, bit: 0 }) } } } }
+        e.bits.retain { b => b.age < b.life }
+        let t = s.age - e.delay
+        let open = t >= 0.0 && !s.ending && (e.span < 0.0 || t <= e.span + dt) && e.shape != .Skip
+        if open {
+            let u = if e.span > 0.0 { (t / e.span).min(1.0) } else { 0.0 }
+            let n: u64 = 0
+            if e.single {
+                if !e.fired { n = e.rate.roll(0.0, mut r).x.max(1.0).to_u64() }
+            } else if e.period <= 0.0 || std.f32.rem_euclid(t, e.period) < e.active {
+                e.debt += (e.rate.at(u).x.max(0.0) + (e.by_speed.x * (s.speed - e.by_speed.y)).max(0.0).min(e.by_speed.z)) * dt
+                if !e.fired { e.debt = e.debt.max(1.0) }
+                n = e.debt.to_u64()
+                e.debt -= n.to_f32()
+            }
+            if n > 0 { e.fired = true }
+            if e.shape == .Trail && n > 1 { n = 1 }
+            for _i in 0..n {
+                if e.bits.len() >= MAX_BITS { break }
+                if e.odds < 1.0 && r.next() > e.odds { continue }
+                let b = e.birth(root, u, mut r)
+                if !e.child_on_death && s.depth < 3 && kids.len() < 64 && r.next() < e.child_odds.roll(0.0, mut r).x.max(0.0) + 0.001 { for k in e.children { kids.push(Kid { hash: k.0, bone: k.1, root: b.basis.rigid(b.origin.add(b.pos)), depth: s.depth + 1, sys: s.id, bit: b.id }) } }
+                e.bits.push(b)
+            }
+        }
+        if e.shape == .Trail { trail_step(mut e, root, dt, open) }
+    }
+}
+/// Trails remember where the emitter has been and draw a ribbon through it.
+fn trail_step(mut e: Emitter, root: M34, dt: f32, open: bool) {
+    for m in mut e.marks { m.age += dt }
+    let life = e.life.at(0.0).x
+    let keep = if life < 0.0 { 1.0 } else { life.max(0.02) }
+    e.marks.retain { m => m.age < keep }
+    if !open { return }
+    let m = if e.local { root.rigid(root.origin()) } else { IDENTITY.rigid(root.origin()) }
+    let p = m.point(e.place.at(0.0).xyz().add(e.offset.at(0.0).xyz()))
+    let side = m.then_local(euler(e.birth_rot.at(0.0).xyz())).axis_x()
+    let along: f32 = 0.0
+    let n = e.marks.len()
+    if n > 0 {
+        let l = e.marks[n - 1]
+        let step = p.minus(l.pos).length()
+        if step < 0.5 || n > 200 { return }
+        along = l.along + step
+    }
+    e.marks.push(Mark { pos: p, side, age: 0.0, along })
+}
+
+pub fn System.done(s: System) -> bool {
+    for e in s.emitters {
+        if e.shape == .Skip { continue }
+        if e.bits.len() > 0 || e.marks.len() > 0 { return false }
+        if s.ending { continue }
+        if s.age - e.delay <= 0.05 { return false }
+        if e.single && e.fired { continue }
+        if e.span < 0.0 || s.age - e.delay <= e.span { return false }
+    }
+    true
+}
+
+pub struct Eye { pos: V3, right: V3, up: V3, front: V3 }
+/// One draw call: which emitter, and which quads or particle it covers.
+@derive(Copy)
+pub struct Draw { pass: f32, sys: u32, em: u32, first: u32, count: u32, bit: u32 }
+
+fn look_at(kind: i32, other: f32, b: Bit) -> f32 {
+    match kind { -1 => other, 3 => b.rand, 0 => 0.0, 1 => b.age / b.life, _ => b.age / b.life }
+}
+fn spun(x: f32, y: f32, degrees: f32, cx: f32, cy: f32) -> (f32, f32) {
+    if degrees == 0.0 { return (x, y) }
+    let (s, c) = std.f32.sin_cos(degrees * 0.017_453_29)
+    ((x - cx) * c - (y - cy) * s + cx, (x - cx) * s + (y - cy) * c + cy)
+}
+/// How far the textures have slid: the particle's own scroll plus the emitter's.
+pub fn Emitter.slide(e: Emitter, b: Bit, age: f32) -> V4 {
+    let k = v4(b.uv.x + e.uv_emit.x * age, b.uv.y + e.uv_emit.y * age, b.uv.z + e.uv_emit_b.x * age, b.uv.w + e.uv_emit_b.y * age)
+    if e.clamp_a { k.x = std.f32.clamp(k.x, -1.0, 1.0); k.y = std.f32.clamp(k.y, -1.0, 1.0) }
+    if e.clamp_b { k.z = std.f32.clamp(k.z, -1.0, 1.0); k.w = std.f32.clamp(k.w, -1.0, 1.0) }
+    k
+}
+pub fn Emitter.color_of(e: Emitter, b: Bit, u: f32) -> V4 {
+    let c = b.color.times(e.color.at(u)).times(e.gain)
+    if b.freed >= 0.0 && e.linger_color.set { c = c.times(e.linger_color.at(e.let_go(b))) }
+    c
+}
+fn Emitter.let_go(_e: Emitter, b: Bit) -> f32 { let w = b.life - b.freed; if w > 0.0 { (b.age - b.freed) / w } else { 1.0 } }
+pub fn Emitter.erosion_of(e: Emitter, b: Bit, u: f32) -> f32 { if b.freed >= 0.0 && e.linger_erode.set { e.linger_erode.at(e.let_go(b)).x } else { e.erode.at(u).x } }
+fn corner(mut v: Vec<f32>, p: V3, c: V4, e: Emitter, b: Bit, slide: V4, uv: V4, drive: f32, look: V4) {
+    push3(mut v, p)
+    push4(mut v, c)
+    let f = if e.frames > 1.0 { std.f32.rem_euclid(b.frame, e.frames).floor() } else { 0.0 }
+    let dx = if e.div.x != 0.0 { e.div.x } else { 1.0 }
+    let dy = if e.div.y != 0.0 { e.div.y } else { 1.0 }
+    let col = std.f32.rem_euclid(f, dx.max(1.0))
+    let row = (f / dx.max(1.0)).floor()
+    let x = uv.x * e.flip.x
+    let y = uv.y * e.flip.y
+    if e.flip.x < 0.0 { x += 1.0 }
+    if e.flip.y < 0.0 { y += 1.0 }
+    let qa = spun(x, y, b.turn, e.center.x, e.center.y)
+    x = qa.0
+    y = qa.1
+    let qb = spun(if e.flip_b.x < 0.0 { 1.0 - uv.x } else { uv.x }, if e.flip_b.y < 0.0 { 1.0 - uv.y } else { uv.y }, b.turn_b, e.center_b.x, e.center_b.y)
+    v.push((x * e.uv_scale.x + col) / dx + slide.x)
+    v.push((y * e.uv_scale.y + row) / dy + slide.y)
+    v.push(qb.0 * e.uv_scale_b.x / (if e.div_b.x != 0.0 { e.div_b.x } else { 1.0 }) + slide.z)
+    v.push(qb.1 * e.uv_scale_b.y / (if e.div_b.y != 0.0 { e.div_b.y } else { 1.0 }) + slide.w)
+    // The untouched position, for shapes that stay put while their picture moves.
+    v.push(uv.x)
+    v.push(uv.w)
+    v.push(look.x)
+    v.push(look.y)
+    v.push(drive)
+}
+
+/// Builds the camera-dependent geometry of a system and lists its draw calls.
+pub fn System.build(s: System, index: u32, eye: Eye, mut v: Vec<f32>, mut out: Vec<Draw>) {
+    for k in 0..s.emitters.len() {
+        let e = s.emitters[k]
+        let first = (v.len() / 64).to_u32()
+        if e.shape == .Trail { ribbon(e, eye, s.age, mut v); let n = (v.len() / 64).to_u32() - first; if n > 0 { out.push(Draw { pass: e.pass, sys: index, em: k.to_u32(), first, count: n, bit: 0 }) }; continue }
+        for i in 0..e.bits.len() {
+            let b = e.bits[i]
+            let u = b.age / b.life
+            if e.shape == .Solid || e.shape == .Body { out.push(Draw { pass: e.pass, sys: index, em: k.to_u32(), first: 0, count: 0, bit: i.to_u32() }); continue }
+            let m = e.frame_of(b, u)
+            let size = e.size_of(b, u)
+            let c = e.color_of(b, u)
+            let slide = e.slide(b, s.age)
+            let p = m.origin()
+            let x = m.axis_x()
+            let y = m.axis_y()
+            let base: f32 = -0.5
+            if e.shape == .Billboard {
+                let (sn, cs) = std.f32.sin_cos(b.rot.x * 0.017_453_29)
+                let r = eye.right
+                let q = eye.up
+                if e.directed && e.stretch > 0.0 { size.y *= (b.vel.length() * e.stretch).max(e.stretch_min) }
+                if e.directed && b.vel.length() > 0.1 {
+                    let w = v3(0.0, 0.0, 0.0).add(b.vel.unit())
+                    q = r.scale(w.dot(eye.right)).add(eye.up.scale(w.dot(eye.up))).unit()
+                    r = q.cross(eye.front).unit().scale(-1.0)
+                }
+                x = r.scale(cs).add(q.scale(sn))
+                y = q.scale(cs).minus(r.scale(sn))
+            }
+            if e.shape == .Ray { base = 0.0; x = y.cross(eye.pos.minus(p)).unit() }
+            let last: f32 = 0.0
+            if e.shape == .Beam {
+                base = 0.0
+                let from = p.add(b.basis.dir(e.beam_from))
+                let to = b.basis.dir(e.beam_to.minus(e.beam_from))
+                if s.aim != -1 { to = s.target.origin().add(s.target.rigid(ZERO).dir(e.beam_end)).add(b.pos).minus(from) }
+                p = from
+                y = to.unit()
+                x = y.cross(eye.pos.minus(p)).unit()
+                size = v3(size.x, to.length(), 1.0)
+                // Tiled beams repeat their texture along the way, and their first scroll axis follows it.
+                let tile = e.beam_tile.at(0.0).y
+                if e.beam_tile.odds.len() > 1 { tile *= e.beam_tile.odds[1].pick(b.rand) }
+                if tile > 1.0 { last = 1.0 - size.y / tile; slide = v4(slide.y, slide.x, slide.z, slide.w) }
+            }
+            if e.shape == .Ground { x = v3(1.0, 0.0, 0.0); y = v3(0.0, 0.0, 1.0); p.y = 1.0 }
+            x = x.scale(size.x)
+            y = y.scale(size.y)
+            let drive = e.erosion_of(b, u)
+            let look = v4(look_at(e.look[0], u, b) * e.look_scale.x + e.look_off.x, look_at(e.look[1], 0.0, b) * e.look_scale.y + e.look_off.y, 0.0, 0.0)
+            corner(mut v, p.add(x.scale(-0.5)).add(y.scale(base + 1.0)), c, e, b, slide, v4(0.0, last, 0.0, 0.0), drive, look)
+            corner(mut v, p.add(x.scale(0.5)).add(y.scale(base + 1.0)), c, e, b, slide, v4(1.0, last, 0.0, 0.0), drive, look)
+            corner(mut v, p.add(x.scale(-0.5)).add(y.scale(base)), c, e, b, slide, v4(0.0, 1.0, 0.0, 1.0), drive, look)
+            corner(mut v, p.add(x.scale(0.5)).add(y.scale(base)), c, e, b, slide, v4(1.0, 1.0, 0.0, 1.0), drive, look)
+        }
+        let n = (v.len() / 64).to_u32() - first
+        if n > 0 { out.push(Draw { pass: e.pass, sys: index, em: k.to_u32(), first, count: n, bit: 0 }) }
+    }
+}
+fn ribbon(e: Emitter, eye: Eye, age: f32, mut v: Vec<f32>) {
+    let n = e.marks.len()
+    if n < 2 || e.bits.len() == 0 { return }
+    let b = e.bits[e.bits.len() - 1]
+    let life = e.life.at(0.0).x.max(0.02)
+    let total = e.marks[n - 1].along - e.marks[0].along
+    if total < 1.0 { return }
+    for i in 1..n {
+        for j in 0..2u64 {
+            let m = e.marks[i - 1 + j]
+            let dir = e.marks[i].pos.minus(e.marks[i - 1].pos).unit()
+            let side = if e.width_mode { m.side } else { dir.cross(eye.pos.minus(m.pos)).unit() }
+            let u = (m.age / life).min(1.0)
+            let w = side.scale(b.size.x * e.size.at(u).x * 0.5)
+            let c = e.color_of(b, u)
+            let slide = e.slide(b, age)
+            let a = if e.tiling > 0.0 { m.along / e.tiling } else { (e.marks[n - 1].along - m.along) / total }
+            let look = v4(u, 0.0, 0.0, 0.0)
+            corner(mut v, m.pos.add(w), c, e, b, slide, v4(a, 0.0, 0.0, 0.0), e.erode.at(u).x, look)
+            corner(mut v, m.pos.minus(w), c, e, b, slide, v4(a, 1.0, 0.0, 1.0), e.erode.at(u).x, look)
+        }
+    }
+}
+pub fn Emitter.size_of(e: Emitter, b: Bit, u: f32) -> V3 {
+    let k = e.size.at(u).xyz()
+    if e.uniform { k = v3(k.x, k.x, k.x) }
+    if b.freed >= 0.0 && e.linger_size.set { k = k.times(e.linger_size.at(e.let_go(b)).xyz()) }
+    b.size.times(k)
+}
+pub fn Emitter.frame_of(e: Emitter, b: Bit, u: f32) -> M34 {
+    let base = b.basis
+    if e.directed && b.vel.length() > 0.1 {
+        let z = b.vel.unit()
+        let up = if z.y.abs() > 0.99 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+        let x = up.cross(z).unit()
+        base = from_axes(x, z.cross(x), z, ZERO)
+    }
+    let m = base.then_local(euler(b.rot))
+    if e.post.dot(e.post) > 0.0 { m = base.then_local(euler(e.post)).then_local(euler(b.rot)) }
+    from_axes(m.axis_x(), m.axis_y(), m.axis_z(), b.origin.add(b.pos))
+}

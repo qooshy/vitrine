@@ -1,0 +1,51 @@
+namespace vitrine
+
+/// One input event from the native window.
+@repr(C) @derive(Copy)
+pub struct Event {
+    kind: i32
+    x: i32
+    y: i32
+    a: i32
+}
+
+/// The native layer in `native/win.c`.
+pub extern service Win {
+    fn init(hidden: i32) -> i32 = "vt_init"
+    fn title(s: [u8]) = "vt_title"
+    fn wait(ms: i32) = "vt_wait"
+    fn poll(mut e: Event) -> i32 = "vt_poll"
+    fn width() -> f32 = "vt_width"
+    fn height() -> f32 = "vt_height"
+    fn scale() -> f32 = "vt_scale"
+    fn visible() -> i32 = "vt_visible"
+    fn time() -> f64 = "vt_time"
+    fn uptime() -> f64 = "vt_uptime"
+    fn open(path: [u8]) -> i64 = "vt_open"
+    fn read(at: u64, mut into: [u8]) -> i64 = "vt_read"
+    fn close() = "vt_close"
+    fn names(mut into: [u8]) -> std.ffi.CSize = "vt_names"
+    fn tex(w: u32, h: u32, fmt: u32, mips: u32, off: [u32], d: [u8]) -> u32 = "vt_tex"
+    fn buf(index: u32, d: [u8]) -> u32 = "vt_buf"
+    fn free(tex: u32, buf: u32) = "vt_free"
+    fn flush() = "vt_flush"
+    fn backdrop(color: u32) = "vt_backdrop"
+    fn begin(frame: [f32]) = "vt_begin"
+    fn bones(rows: [f32]) = "vt_bones"
+    fn model(vb: u32, stride: u32, ib: u32, first: u32, count: u32, base: u32, tex: u32, gloss: u32) = "vt_model"
+    fn shine(lit: u32, map: u32, c: [f32]) = "vt_shine"
+    fn probe(tex: u32, bright: f32) = "vt_probe"
+    fn mat(p: [u32], c: [f32]) = "vt_mat"
+    fn shader(pixel: u32, code: [u8]) -> u32 = "vt_shader"
+    fn real(p: [u32], c: [f32]) = "vt_real"
+    fn bloom() = "vt_bloom"
+    fn cube(w: u32, fmt: u32, mips: u32, d: [u8]) -> u32 = "vt_cube"
+    fn grid() = "vt_grid"
+    fn quads(v: [f32]) = "vt_quads"
+    fn fx(p: [u32], c: [f32]) = "vt_fx"
+    fn ui(v: [u8]) = "vt_ui"
+    fn ready() = "vt_ready"
+    fn present() = "vt_present"
+    fn shot(path: [u8]) -> i32 = "vt_shot"
+    fn font(mut m: [f32]) -> i32 = "vt_font"
+}

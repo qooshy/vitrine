@@ -1,0 +1,255 @@
+namespace vitrine
+
+/// One skin material, reduced to the layers the shared shader knows.
+/// Riot ships about 150 skin shaders; their inputs have telling names, and those names pick the layers here.
+pub struct Mat {
+    /// base, under, matcap, matcap mask, scroll, scroll mask, glow mask, toon ramp, -, iridescence, roughness
+    tex: [u32; 11]
+    tint: V4
+    under_tile: V4
+    under_speed: V4
+    under: bool
+    scroll_tile: V4
+    scroll_speed: V4
+    glow: V4
+    screen: bool
+    fresnel: V4
+    bloom: V4
+    edge: V4
+    cap: V4
+    iridescence: f32
+    solid: bool
+    alpha: f32
+    /// 0 normal, 2 glow only, 3 seen at grazing angles, 4 seen face on
+    look: f32
+    aspect: Option<Aspect>
+    /// The game's own shader for this material, when it could be loaded.
+    real: Option<Real>
+}
+
+struct Inputs { images: Vec<(str, u64)>, values: Vec<(str, V4)>, switches: Vec<(str, bool)> }
+
+fn Inputs.image(m: Inputs, names: [str]) -> u64 {
+    for n in names { for x in m.images { if x.0 == n && x.1 != 0 { return x.1 } } }
+    0
+}
+/// Riot fills unused inputs with 4x4 images; those switch a layer off.
+fn Scene.real_image(mut s: Scene, h: u64) -> u64 needs { Win } {
+    if h == 0 { return 0 }
+    if s.blank.lookup(h) is .Some(b) { return if b { 0 } else { h } }
+    let d = s.fetch(h) catch { Bad { .. } => [] }
+    let b = u32_at(d, 0) == 0x0058_4554 && u16_at(d, 4) <= 4 && u16_at(d, 6) <= 4
+    s.blank.insert(h, b)
+    if b { 0 } else { h }
+}
+fn Inputs.value(m: Inputs, names: [str], other: V4) -> V4 {
+    for n in names { for x in m.values { if x.0 == n { return x.1 } } }
+    other
+}
+/// A switch that is absent counts as `other`.
+fn Inputs.is_on(m: Inputs, name: str, other: bool) -> bool {
+    for x in m.switches { if x.0 == name { return x.1 } }
+    other
+}
+
+fn read_inputs(d: [u8], at: u64, mood: Mood) -> Inputs {
+    let m = Inputs { images: [], values: [], switches: [] }
+    for x in items(d, material_field(d, at, "samplerValues")) { let s = sub(d, x); m.images.push((std.text.ascii_lower_str(text(d, get(d, s, "TextureName"))), file_ref(d, get(d, s, "texturePath")))) }
+    for x in items(d, material_field(d, at, "paramValues")) { let s = sub(d, x); m.values.push((std.text.ascii_lower_str(text(d, get(d, s, "name"))), get_vec(d, s, "value", v4(0.0, 0.0, 0.0, 0.0)))) }
+    for x in items(d, material_field(d, at, "switches")) { let s = sub(d, x); m.switches.push((std.text.ascii_lower_str(text(d, get(d, s, "name"))), get_num(d, s, "on", 1.0) != 0.0)) }
+    let dynamic = sub(d, material_field(d, at, "dynamicMaterial"))
+    for x in items(d, get(d, dynamic, "parameters")) {
+        let s = sub(d, x)
+        if get_num(d, s, "Enabled", 1.0) == 0.0 { continue }
+        let n = std.text.ascii_lower_str(text(d, get(d, s, "name")))
+        for i in 0..m.values.len() { if m.values[i].0 == n { m.values[i].1 = color_from(d, get(d, s, "driver"), m.values[i].1, mood) } }
+    }
+    for x in items(d, get(d, dynamic, "textures")) {
+        let s = sub(d, x)
+        if get_num(d, s, "Enabled", 1.0) == 0.0 { continue }
+        let n = std.text.ascii_lower_str(text(d, get(d, s, "name")))
+        for y in items(d, get(d, s, "options")) {
+            let q = sub(d, y)
+            let h = file_ref(d, get(d, q, "TextureName"))
+            if h == 0 || !holds(d, get(d, q, "driver"), mood) { continue }
+            for i in 0..m.images.len() { if m.images[i].0 == n { m.images[i].1 = h } }
+            break
+        }
+    }
+    let flip = get_sub(d, dynamic, "staticSwitch")
+    if flip != 0 && get_num(d, flip, "Enabled", 1.0) != 0.0 {
+        let n = std.text.ascii_lower_str(text(d, get(d, flip, "name")))
+        let v = holds(d, get(d, flip, "driver"), mood)
+        for i in 0..m.switches.len() { if m.switches[i].0 == n { m.switches[i].1 = v } }
+    }
+    m
+}
+
+fn dim(c: V4, k: f32) -> V4 { v4(c.x * k, c.y * k, c.z * k, c.w) }
+fn any_color(c: V4) -> bool { c.x + c.y + c.z > 0.001 }
+fn moves(c: V4) -> bool { c.x != 0.0 || c.y != 0.0 }
+
+/// Reads a material. `base` is the skin's own texture, which settles which input is the colour.
+pub fn Scene.read_material(mut s: Scene, link: u32, base: u64) -> Option<Mat> needs { Win } {
+    let .Some(o) = s.props.find(link) else { return .None }
+    let m = read_inputs(s.props.files[o.file.to_u64()], o.at, s.mood)
+    if s.read_real(link, base, m) is .Some(r) {
+        let none = v4(0.0, 0.0, 0.0, 0.0)
+        return .Some(Mat { tex: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], tint: WHITE, under_tile: none, under_speed: none, under: false, scroll_tile: none, scroll_speed: none, glow: none, screen: false, fresnel: none, bloom: none, edge: none, cap: none, iridescence: 0.0, solid: false, alpha: 1.0, look: 0.0, aspect: .None, real: .Some(r) })
+    }
+    s.imitate(link, base)
+}
+/// The stand-in used when the game's shader can't be loaded.
+fn Scene.imitate(mut s: Scene, link: u32, base: u64) -> Option<Mat> needs { Win } {
+    let .Some(o) = s.props.find(link) else { return .None }
+    let m = read_inputs(s.props.files[o.file.to_u64()], o.at, s.mood)
+    if m.image(["fbm_texture"]) != 0 && m.image(["lightness_adjustment_texture"]) != 0 { return .Some(s.read_aspect(m)) }
+    let main = if m.is_on("maintex_on", true) { m.image(["main_texture"]) } else { 0 }
+    let diffuse = m.image(["diffuse_texture", "diffusetexture", "diffuse_color", "diffuse_sword_texture", "base_texture", "flipbookblend_tex", "albedo_texture"])
+    let color = if main != 0 { main } else { diffuse }
+    for x in m.images { if x.1 == base && base != 0 && main == 0 { color = base } }
+    if color == 0 { color = material_image(s.props, link, base) }
+    if color == 0 { color = base }
+    let glow_only = m.is_on("scroll_texture_only", false)
+    let one = v4(1.0, 1.0, 0.0, 0.0)
+    let none = v4(0.0, 0.0, 0.0, 0.0)
+    let under = main != 0 && s.real_image(diffuse) != 0 && diffuse != main && m.is_on("mask_on", true)
+    let cap = if m.is_on("matcap_on", true) { m.image(["matcap_tex", "matcap_texture", "matcap", "matcap_01", "matcap_03"]) } else { 0 }
+    cap = s.real_image(cap)
+    let cap_mask = m.image(["matcap_mask", "color_mask_texture", "jelly_diff_mask", "mask", "mask_texture", "mask1"])
+    let screen = m.image(["ss_texture"])
+    let scroll = m.image(["additivescrolltex", "scroll_texture", "scroll_tex", "scrolling_texture", "pan_texture", "panning_tex", "panning_texture", "top_texture", "patterntexture"])
+    scroll = s.real_image(scroll)
+    if scroll == 0 { scroll = s.real_image(screen) }
+    if m.is_on("vfx_on", true) == false { scroll = 0 }
+    let speed = m.value(["additivetexscrollspeed_r", "scroll_speed", "scrolling_rate", "scrolling_speed", "scrollspeed", "alpha_scroll_speed", "vfx_scrolltex_r_uv_scroll_speed", "scroll_tex_speed", "ss_rate", "pan_speed", "panning_speed", "top_scrollspeed", "patterntexscrollspeed_b"], none)
+    let strength = m.value(["additivestrength_r", "additive_intensity"], splat(1.0)).x
+    let glow = dim(m.value(["additivescroll_colortint_r", "additivescroll_colortint", "addative_color", "additive_color", "vfx_scrolltex_r_tint", "scroll_color", "color"], none), strength)
+    // The glow texture and mask may be one image: the mask input then scrolls by itself.
+    let glow_mask = m.image(["additivescroll_mask", "scroll_tex_mask", "scroll_mask", "mask_texture", "mask1", "mask", "pan_mask"])
+    let bloom_power = m.value(["bloom_intensity", "bloomintensity", "bloomvalue", "bloomcolorintensity", "emissionr_strength"], none).x
+    let bloom_image = s.real_image(m.image(["mask_texture_red", "bloom_mask", "outline_bloom_mask", "emissionr_distortiong_texture"]))
+    let bloom = dim(m.value(["bloom_color", "bloomcolor", "emission_bloom_color", "bloom_tintcolor"], none), 0.18 * bloom_power.min(4.0).max(0.0))
+    let fres_color = m.value(["fresnel_color", "fresnelcolor"], none)
+    let size = m.value(["fresnel_size", "fresnel", "fresnel_power"], splat(1.0)).x
+    let see = m.values.len() > 0 && m.is_on("invert_fresnel", false)
+    let shader_alpha = m.value(["alpha_bias"], splat(9.0)).x < 9.0 && fres_color.w > 0.0 && any_color(fres_color) && m.value(["alpha_override"], splat(-1.0)).x >= 0.0
+    let edge_on = m.is_on("outline_on", false)
+    let width = m.value(["outlinethickness"], splat(0.0)).x.max(m.value(["outlinecontrol", "outline_control"], splat(0.0)).x)
+    let ramp = m.image(["toonshadingtex"])
+    let rainbow = m.image(["iridescenttex"])
+    let shine = m.value(["iridescentcontrol"], none)
+    let rma = m.image(["rma_texture"])
+    let tint = m.value(["tintcolor", "maintex_tintcolor"], WHITE)
+    let solid = !m.is_on("use_alpha", true) || (!m.is_on("use_tex_alpha", true) && !m.is_on("blend_alpha", false))
+    let alpha = m.value(["alpha"], splat(1.0)).x
+    let r = Mat {
+        tex: [s.image(color), if under { s.image(diffuse) } else { 0 }, s.image(cap), s.image(cap_mask), s.image(scroll), s.image(glow_mask), s.image(bloom_image), s.image(ramp), 0, s.image(rainbow), s.image(rma)]
+        tint: if any_color(tint) { tint } else { WHITE }
+        under_tile: m.value(["base_tile"], one), under_speed: m.value(["scrollspeedbase"], none), under
+        scroll_tile: m.value(["additivetextile", "noise_scale", "scrolling_scale", "vfx_scrolltex_r_uv_tile", "scroll_tex_tile", "panning_scale", "top_uvscale", "patterntextile_b"], one), scroll_speed: speed
+        glow: if scroll != 0 && glow_mask != 0 && any_color(glow) { v4(glow.x, glow.y, glow.z, 1.0) } else { none }
+        screen: scroll != 0 && scroll == screen
+        fresnel: if any_color(fres_color) && size > 0.0 { v4(fres_color.x, fres_color.y, fres_color.z, size.min(2.0)) } else { none }
+        bloom: if bloom_image != 0 && any_color(bloom) { v4(bloom.x, bloom.y, bloom.z, 1.0) } else { none }
+        edge: if edge_on && width > 0.0 { let c = m.value(["outlinecolor", "outline_color"], none); v4(c.x, c.y, c.z, width.min(0.6)) } else { none }
+        cap: { let c = m.value(["matcap_tintcolor"], WHITE); v4(c.x, c.y, c.z, if cap != 0 { 1.0 } else { 0.0 }) }
+        iridescence: if rainbow != 0 { shine.x.min(1.0).max(0.0) } else { 0.0 }
+        real: .None, aspect: .None, look: if glow_only { 2.0 } else if m.is_on("use_red_to_alpha", false) { 5.0 } else if shader_alpha { if see { 4.0 } else { 3.0 } } else { 0.0 }
+        solid, alpha: if alpha > 0.0 { alpha } else { 1.0 }
+    }
+    // Uniform placeholder masks (a few white pixels) come through as they are.
+    .Some(move r)
+}
+
+pub fn Mat.moving(m: Mat) -> bool {
+    if m.real is .Some(r) { return r.moving() }
+    if m.aspect is .Some(_) { return true }
+    (m.glow.w > 0.0 && moves(m.scroll_speed)) || (m.look == 5.0 && moves(m.scroll_speed)) || (m.under && moves(m.under_speed)) }
+
+pub fn Mat.constants(m: Mat, t: f32, mut c: Vec<f32>) {
+    c.clear()
+    if m.aspect is .Some(a) {
+        push4(mut c, a.pattern)
+        push4(mut c, a.pattern_b)
+        push4(mut c, v4((a.pan.x * t).fract(), (a.pan.y * t).fract(), (a.pan.z * t).fract(), (a.pan.w * t).fract()))
+        push4(mut c, a.warp)
+        push4(mut c, v4((a.warp_pan.x * t).fract(), (a.warp_pan.y * t).fract(), (a.warp_pan.z * t).fract(), (a.warp_pan.w * t).fract()))
+        push4(mut c, a.parts)
+        push4(mut c, a.glow)
+        push4(mut c, a.fresnel)
+        push4(mut c, a.fbm)
+        push4(mut c, a.extra)
+        return
+    }
+    push4(mut c, m.tint)
+    push4(mut c, v4(m.under_tile.x, m.under_tile.y, (m.under_speed.x * t).fract(), (m.under_speed.y * t).fract()))
+    let k: f32 = if m.screen { 1.0 } else { 0.0 }
+    push4(mut c, v4(m.scroll_tile.x, m.scroll_tile.y, (m.scroll_speed.x * t).fract(), (m.scroll_speed.y * t).fract()))
+    push4(mut c, m.glow)
+    push4(mut c, m.fresnel)
+    push4(mut c, m.bloom)
+    push4(mut c, m.edge)
+    push4(mut c, m.cap)
+    push4(mut c, v4(on(m.tex[7]), m.iridescence, on(m.tex[10]), if m.look > 0.0 { m.look } else if m.solid { 1.0 } else { 0.0 }))
+    push4(mut c, v4(on(m.tex[1]), k, m.alpha, on(m.tex[3])))
+}
+
+/// Riot's newer all-in-one skin shader: patterns, flames and glow panned and warped over the skin.
+pub struct Aspect {
+    pattern: V4
+    pattern_b: V4
+    pan: V4
+    warp: V4
+    warp_pan: V4
+    parts: V4
+    glow: V4
+    fresnel: V4
+    fbm: V4
+    extra: V4
+}
+fn way(m: Inputs, dir: str, speed: str) -> V4 {
+    let d = m.value([dir.clone()], v4(0.0, 0.0, 0.0, 0.0))
+    let k = m.value([speed.clone()], splat(0.0)).x
+    v4(d.x * k, d.y * k, 0.0, 0.0)
+}
+fn yes(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+fn Scene.read_aspect(mut s: Scene, m: Inputs) -> Mat needs { Win } {
+    let one = v4(1.0, 1.0, 0.0, 0.0)
+    let none = v4(0.0, 0.0, 0.0, 0.0)
+    let diffuse = s.real_image(m.image(["diffuse_texture"]))
+    let gradient = s.real_image(m.image(["gradient"]))
+    let p1 = if m.is_on("use_pattern_one", false) { s.real_image(m.image(["pattern_01"])) } else { 0 }
+    let p2 = if m.is_on("use_pattern_two", false) { s.real_image(m.image(["pattern_02"])) } else { 0 }
+    let mask = s.real_image(m.image(["mask_texture"]))
+    let fbm = if m.is_on("use_fbm", false) { s.real_image(m.image(["fbm_texture"])) } else { 0 }
+    let bent = if m.is_on("use_distortion", false) || diffuse == 0 { s.real_image(m.image(["distortion_texture"])) } else { 0 }
+    let edge = if m.is_on("use_fresnel", false) || m.is_on("use_inner_fresnel", false) { s.real_image(m.image(["fresnel_color_texture"])) } else { 0 }
+    let edge_mask = s.real_image(m.image(["fresnel_mask"]))
+    let shape = if m.is_on("use_alpha_multiplier_texture", false) { s.real_image(m.image(["alpha_multiplier_texture"])) } else { 0 }
+    let see = m.is_on("use_patterns_alpha", false)
+    let t1 = m.value(["pattern_01_tile"], one)
+    let t2 = m.value(["pattern_02_tile"], one)
+    let a = way(m, "panner_scrolldirection", "panner_scrollspeed")
+    let b = way(m, "panner_scrolldirection_02", "panner_scrollspeed_02")
+    let w = m.value(["distortion_tiling"], one)
+    let wp = way(m, "distortion_scrolldirection", "distortion_scrollspeed")
+    let fp = way(m, "warp1_scrolldirection", "warp1_scrollspeed")
+    let ft = m.value(["warp1_tiling"], one)
+    let step = m.value(["fbm_alpha_smoothstep"], v4(0.0, 1.0, 0.0, 0.0))
+    let bloom = m.value(["bloom_strength"], none).x
+    let color = m.value(["fresnel_color"], none)
+    let pan_on = yes(m.is_on("use_panner", false))
+    let x = Aspect {
+        pattern: v4(t1.x, t1.y, 0.0, 0.0), pattern_b: v4(t2.x, t2.y, 0.0, 0.0), pan: v4(a.x * pan_on, a.y * pan_on, b.x * pan_on, b.y * pan_on)
+        warp: v4(w.x, w.y, m.value(["distortion_strength"], none).x, yes(see)), warp_pan: v4(wp.x, wp.y, fp.x, fp.y)
+        parts: v4(yes(diffuse != 0), yes(gradient != 0), yes(p1 != 0), yes(p2 != 0))
+        glow: v4(yes(mask != 0), yes(fbm != 0), yes(shape != 0), m.value(["alpha_multiplier"], splat(1.0)).x)
+        fresnel: v4(color.x, color.y, color.z, yes(edge != 0)), fbm: v4(ft.x, ft.y, step.x, step.y)
+        extra: v4(yes(edge_mask != 0), m.value(["fresnel_as_mask_power"], splat(1.0)).x.max(0.05), 1.0 + bloom * 0.12, yes(m.is_on("pattern_one_additive_mask", false)))
+    }
+    Mat {
+        tex: [s.image(diffuse), s.image(p1), s.image(p2), s.image(mask), s.image(fbm), s.image(bent), s.image(gradient), s.image(edge), 0, s.image(edge_mask), s.image(shape)]
+        tint: WHITE, under_tile: one, under_speed: none, under: false, scroll_tile: one, scroll_speed: none, glow: none, screen: false, fresnel: none, bloom: none, edge: none, cap: none, iridescence: 0.0, solid: false, alpha: 1.0, look: 0.0, aspect: .Some(x), real: .None
+    }
+}

@@ -1,0 +1,128 @@
+namespace vitrine
+
+pub struct Skin {
+    id: u32
+    name: str
+    lower: str
+    /// Chromas point at the skin they recolour; 0 for a skin of its own.
+    parent: u32
+    color: u32
+}
+
+pub struct Champ {
+    id: u32
+    name: str
+    lower: str
+    alias: str
+    skins: Vec<Skin>
+}
+
+const DATA: str = "plugins/rcp-be-lol-game-data/global/"
+
+/// Folds case and the common French accents so a search for "cles" finds "Clés".
+pub fn fold(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c >= 65 && c <= 90 { c += 32 }
+        if c >= 0xC0 && c <= 0xDE && c != 0xD7 { c += 32 }
+        let r: u32 = match c {
+            0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 => 97
+            0xE7 => 99
+            0xE8 | 0xE9 | 0xEA | 0xEB => 101
+            0xEC | 0xED | 0xEE | 0xEF => 105
+            0xF1 => 110
+            0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 => 111
+            0xF9 | 0xFA | 0xFB | 0xFC => 117
+            0x2019 => 39
+            _ => c
+        }
+        out.push_scalar(r)
+    }
+    out
+}
+
+fn hex_digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { 0 }
+}
+
+/// "#RRGGBB" to 0xAABBGGRR.
+fn css_color(s: [u8]) -> u32 {
+    if s.len() < 7 { return 0xff80_8080 }
+    let v = [hex_digit(s[1]), hex_digit(s[2]), hex_digit(s[3]), hex_digit(s[4]), hex_digit(s[5]), hex_digit(s[6])]
+    0xff00_0000 | (v[4] * 16 + v[5]) << 16 | (v[2] * 16 + v[3]) << 8 | (v[0] * 16 + v[1])
+}
+
+fn find_champ(list: Vec<Champ>, id: u32) -> Option<u64> { list.find_index { c => c.id == id } }
+
+fn add_skin(mut list: Vec<Champ>, id: u32, move name: str, parent: u32, color: u32) {
+    let .Some(i) = find_champ(list, id / 1000) else { return }
+    let lower = fold(name)
+    list[i].skins.push(Skin { id, name: move name, lower: move lower, parent, color })
+}
+
+fn read_skins(d: [u8], mut list: Vec<Champ>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(d)
+    while root.next_field()? is .Some(f) {
+        let c = f.value
+        let id: u32 = 0
+        let name = ""
+        let extra: Vec<std.json.Cursor> = []
+        while c.next_field()? is .Some(g) {
+            let k = g.key_raw
+            if k.eq(b"id") { id = g.value.as_u64()?.to_u32() }
+            else if k.eq(b"name") { name = g.value.as_str()? }
+            else if (k.eq(b"chromas") || k.eq(b"questSkinInfo")) && g.value.kind()? != .Null { extra.push(g.value) }
+        }
+        if id / 1000 >= 3000 { continue }
+        let base = id
+        add_skin(mut list, id, move name, 0, 0)
+        for e in extra {
+            let list_at = e
+            let tiers = e.kind()? is .Object
+            if tiers { if e.opt_field("tiers")? is .Some(t) { list_at = t } else { continue } }
+            while list_at.next_elem()? is .Some(k) {
+                let kid = k.u64_or("id", 0)?.to_u32()
+                if kid == base || kid == 0 { continue }
+                let color: u32 = 0
+                if k.opt_field("colors")? is .Some(cs) {
+                    let walk = cs
+                    if walk.next_elem()? is .Some(c0) { color = css_color(c0.as_str_raw()?) }
+                }
+                add_skin(mut list, kid, k.str_or("name", "")?, if tiers { 0 } else { base }, color)
+            }
+        }
+    }
+}
+
+fn read_champs(d: [u8]) -> Vec<Champ> fails { std.json.Bad } {
+    let out: Vec<Champ> = []
+    let c = std.json.Cursor.new(d)
+    while c.next_elem()? is .Some(e) {
+        let id = e.i64_or("id", -1)?
+        if id <= 0 || id >= 3000 { continue }
+        let name = e.str_or("name", "")?
+        out.push(Champ { id: id.to_u32(), lower: fold(name), name: move name, alias: e.str_or("alias", "")?, skins: [] })
+    }
+    out
+}
+
+/// Reads champion and skin names from the installed client, in `lang` ("default" is English).
+pub fn load_catalog(root: str, lang: str) -> Vec<Champ> needs { Win } fails { Bad } {
+    let files = ["default-assets2.wad", "default-assets.wad", "fr_FR-assets.wad"]
+    let hc = path_hash("$DATA$lang/v1/champion-summary.json")
+    let hs = path_hash("$DATA$lang/v1/skins.json")
+    let order: [u64; 3] = if lang == "default" { [0, 1, 2] } else { [2, 0, 1] }
+    for i in order {
+        let w = Wad.open("$root/Plugins/rcp-be-lol-game-data/${files[i]}") catch { _ => continue }
+        if w.find(hs) is .None { continue }
+        let champs = w.read(hc)?
+        let skins = w.read(hs)?
+        let list = read_champs(champs) catch { std.json.Bad { .. } => fail Bad { why: "Unreadable champion list" } }
+        read_skins(skins, mut list) catch { std.json.Bad { .. } => fail Bad { why: "Unreadable skin list" } }
+        for c in mut list { c.skins.sort_by { a, b => a.id.cmp(b.id) } }
+        list.sort_by { a, b => a.lower.cmp(b.lower) }
+        return list
+    }
+    fail Bad { why: "No League client data for language $lang" }
+}

@@ -1,0 +1,95 @@
+namespace vitrine
+
+@derive(Copy)
+pub struct V3 { x: f32, y: f32, z: f32 }
+@derive(Copy)
+pub struct V4 { x: f32, y: f32, z: f32, w: f32 }
+/// A 3x4 transform in rows: three axes and a translation column.
+@derive(Copy)
+pub struct M34 { a: V4, b: V4, c: V4 }
+
+pub const ZERO: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const ONE: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+pub const WHITE: V4 = V4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+pub const IDENTITY: M34 = M34 { a: V4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }, b: V4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }, c: V4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 } }
+
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+pub fn v4(x: f32, y: f32, z: f32, w: f32) -> V4 { V4 { x, y, z, w } }
+pub fn V4.xyz(v: V4) -> V3 { V3 { x: v.x, y: v.y, z: v.z } }
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn V3.minus(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn V3.scale(a: V3, k: f32) -> V3 { v3(a.x * k, a.y * k, a.z * k) }
+pub fn V3.times(a: V3, b: V3) -> V3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn V3.cross(a: V3, b: V3) -> V3 { v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+pub fn V3.length(a: V3) -> f32 { a.dot(a).sqrt() }
+pub fn V3.unit(a: V3) -> V3 { let n = a.length(); if n > 0.00001 { a.scale(1.0 / n) } else { ZERO } }
+pub fn V3.mix(a: V3, b: V3, t: f32) -> V3 { a.add(b.minus(a).scale(t)) }
+pub fn V3.least(a: V3, b: V3) -> V3 { v3(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) }
+pub fn V3.most(a: V3, b: V3) -> V3 { v3(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) }
+pub fn V4.times(a: V4, b: V4) -> V4 { v4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w) }
+pub fn V4.mix(a: V4, b: V4, t: f32) -> V4 { v4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t) }
+pub fn V4.dot(a: V4, b: V4) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+pub fn M34.point(m: M34, p: V3) -> V3 { m.dir(p).add(m.origin()) }
+pub fn M34.dir(m: M34, p: V3) -> V3 { v3(m.a.xyz().dot(p), m.b.xyz().dot(p), m.c.xyz().dot(p)) }
+pub fn M34.origin(m: M34) -> V3 { v3(m.a.w, m.b.w, m.c.w) }
+pub fn M34.axis_x(m: M34) -> V3 { v3(m.a.x, m.b.x, m.c.x) }
+pub fn M34.axis_y(m: M34) -> V3 { v3(m.a.y, m.b.y, m.c.y) }
+pub fn M34.axis_z(m: M34) -> V3 { v3(m.a.z, m.b.z, m.c.z) }
+pub fn from_axes(x: V3, y: V3, z: V3, o: V3) -> M34 { M34 { a: v4(x.x, y.x, z.x, o.x), b: v4(x.y, y.y, z.y, o.y), c: v4(x.z, y.z, z.z, o.z) } }
+fn row_mul(r: V4, m: M34) -> V4 {
+    v4(r.x * m.a.x + r.y * m.b.x + r.z * m.c.x, r.x * m.a.y + r.y * m.b.y + r.z * m.c.y, r.x * m.a.z + r.y * m.b.z + r.z * m.c.z, r.x * m.a.w + r.y * m.b.w + r.z * m.c.w + r.w)
+}
+/// `m.then_local(n)` applies `n` first, then `m`.
+pub fn M34.then_local(m: M34, n: M34) -> M34 { M34 { a: row_mul(m.a, n), b: row_mul(m.b, n), c: row_mul(m.c, n) } }
+/// The same axes at unit length and another origin.
+pub fn M34.rigid(m: M34, o: V3) -> M34 { from_axes(m.axis_x().unit(), m.axis_y().unit(), m.axis_z().unit(), o) }
+
+pub fn trs(t: V3, q: V4, s: V3) -> M34 {
+    let (x, y, z, w) = (q.x, q.y, q.z, q.w)
+    M34 {
+        a: v4((1.0 - 2.0 * (y * y + z * z)) * s.x, 2.0 * (x * y - z * w) * s.y, 2.0 * (x * z + y * w) * s.z, t.x)
+        b: v4(2.0 * (x * y + z * w) * s.x, (1.0 - 2.0 * (x * x + z * z)) * s.y, 2.0 * (y * z - x * w) * s.z, t.y)
+        c: v4(2.0 * (x * z - y * w) * s.x, 2.0 * (y * z + x * w) * s.y, (1.0 - 2.0 * (x * x + y * y)) * s.z, t.z)
+    }
+}
+pub fn scaled(k: f32) -> M34 { M34 { a: v4(k, 0.0, 0.0, 0.0), b: v4(0.0, k, 0.0, 0.0), c: v4(0.0, 0.0, k, 0.0) } }
+/// Rotation from degrees about X, then Y, then Z axes of the parent.
+pub fn euler(r: V3) -> M34 {
+    let k = std.f32.PI / 180.0
+    let (sx, cx) = std.f32.sin_cos(r.x * k)
+    let (sy, cy) = std.f32.sin_cos(r.y * k)
+    let (sz, cz) = std.f32.sin_cos(r.z * k)
+    M34 {
+        a: v4(cy * cz, sx * sy * cz - cx * sz, cx * sy * cz + sx * sz, 0.0)
+        b: v4(cy * sz, sx * sy * sz + cx * cz, cx * sy * sz - sx * cz, 0.0)
+        c: v4(-sy, sx * cy, cx * cy, 0.0)
+    }
+}
+pub fn about(axis: V3, degrees: f32) -> M34 {
+    let u = axis.unit()
+    let (s, c) = std.f32.sin_cos(degrees * std.f32.PI / 360.0)
+    trs(ZERO, v4(u.x * s, u.y * s, u.z * s, c), ONE)
+}
+pub fn nlerp(a: V4, b: V4, t: f32) -> V4 {
+    let e = if a.dot(b) < 0.0 { v4(-b.x, -b.y, -b.z, -b.w) } else { b }
+    unit4(a.mix(e, t))
+}
+pub fn unit4(q: V4) -> V4 {
+    let n = q.dot(q).sqrt()
+    if n > 0.00001 { v4(q.x / n, q.y / n, q.z / n, q.w / n) } else { v4(0.0, 0.0, 0.0, 1.0) }
+}
+pub fn push3(mut v: Vec<f32>, p: V3) { v.push(p.x); v.push(p.y); v.push(p.z) }
+pub fn push4(mut v: Vec<f32>, p: V4) { v.push(p.x); v.push(p.y); v.push(p.z); v.push(p.w) }
+
+/// A small xorshift generator: particle looks only need cheap noise.
+pub struct Rand { s: u32 }
+pub fn Rand.next(mut r: Rand) -> f32 {
+    let x = r.s
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    r.s = x
+    (x >> 8).to_f32() / 16777216.0
+}

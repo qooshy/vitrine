@@ -1,0 +1,318 @@
+namespace vitrine
+
+/// What the viewer pretends is happening in game: active buffs, chosen upgrade, playing animation.
+/// Riot attaches auras, body parts, textures and colours to conditions over these.
+pub struct Mood {
+    /// Active buffs with their stack counts.
+    buffs: Vec<(u32, f32)>
+    gear: f32
+    clip: u32
+    clip_name: str
+    fraction: f32
+    /// Body parts on screen.
+    seen: Vec<u32>
+}
+pub fn Mood.new() -> Mood { Mood { buffs: [], gear: 0.0, clip: 0, clip_name: "", fraction: 0.0, seen: [] } }
+
+fn Mood.stacks(m: Mood, k: u32) -> f32 {
+    for b in m.buffs { if b.0 == k && k != 0 { return b.1 } }
+    0.0
+}
+/// Buffs are named by hash in new data and by script name in old data.
+fn buff_key(d: [u8], st: u64) -> u32 {
+    let h = hash32(d, get(d, st, "Spell"))
+    if h != 0 { return h }
+    let s = text(d, get(d, st, "mScriptName"))
+    if s.len() > 0 { key(s) } else { 0 }
+}
+
+/// Whether a condition holds. Things only a real match knows (enemies, grass, damage) count as false.
+pub fn holds(d: [u8], v: Val, m: Mood) -> bool {
+    let c = sub_class(d, v)
+    let st = sub(d, v)
+    if c == 0 { return true }
+    if c == key("NotMaterialDriver") { return !holds(d, get(d, st, "mDriver"), m) }
+    if c == key("AllTrueMaterialDriver") { for x in items(d, get(d, st, "mDrivers")) { if !holds(d, x, m) { return false } }; return true }
+    if c == key("OneTrueMaterialDriver") { for x in items(d, get(d, st, "mDrivers")) { if holds(d, x, m) { return true } }; return false }
+    if c == key("DelayedBoolMaterialDriver") || c == key("FixedDurationTriggeredBoolDriver") { return holds(d, get(d, st, "mBoolDriver"), m) }
+    if c == key("HasBuffDynamicMaterialBoolDriver") { return m.stacks(buff_key(d, st)) > 0.0 }
+    if c == key("HasGearDynamicMaterialBoolDriver") { return get_num(d, st, "mGearIndex", 0.0) == m.gear }
+    if c == key("IsAnimationPlayingDynamicMaterialBoolDriver") { for x in items(d, get(d, st, "mAnimationNames")) { if hash32(d, x) == m.clip && m.clip != 0 { return true } }; return false }
+    if c == key("SubmeshVisibilityBoolDriver") {
+        let want = get_num(d, st, "VISIBLE", 1.0) != 0.0
+        let any = flag(d, st, "AnySubmesh")
+        let all = true
+        let one = false
+        for x in items(d, get(d, st, "Submeshes")) { if m.seen.contains(hash32(d, x)) == want { one = true } else { all = false } }
+        return if any { one } else { one && all }
+    }
+    if c == key("FloatComparisonMaterialDriver") {
+        let a = amount(d, get(d, st, "mValueA"), m)
+        let b = amount(d, get(d, st, "mValueB"), m)
+        return match get_num(d, st, "mOperator", 0.0).to_u32() { 0 => (a - b).abs() < 0.001, 1 => a > b, 2 => a >= b, 3 => a < b, _ => a <= b }
+    }
+    if c == key("IsDeadDynamicMaterialBoolDriver") { return m.clip_name.starts_with("death") }
+    if c == key("IsMovingBoolDriver") { return m.clip_name.starts_with("run") || m.clip_name.starts_with("homeguard") }
+    if c == key("IsAttackingBoolDriver") { return m.clip_name.starts_with("attack") || m.clip_name.starts_with("crit") }
+    if c == key("IsCastingBoolDriver") { return m.clip_name.starts_with("spell${get_num(d, st, "SpellSlot", 0.0).to_u32() + 1}") }
+    if c == key("IsLocalPlayerBoolDriver") { return true }
+    if c == key("LearnedSpellDynamicMaterialBoolDriver") { return true }
+    // A check of the unit's tags: this is always a champion.
+    if c == 0x1827_8f59 { return true }
+    false
+}
+
+/// The number behind a driver.
+pub fn amount(d: [u8], v: Val, m: Mood) -> f32 {
+    let c = sub_class(d, v)
+    let st = sub(d, v)
+    if c == key("FloatLiteralMaterialDriver") { return get_num(d, st, "mValue", 0.0) }
+    if c == key("BuffCounterDynamicMaterialFloatDriver") { return m.stacks(buff_key(d, st)) }
+    if c == key("AnimationFractionDynamicMaterialFloatDriver") { return if hash32(d, get(d, st, "mAnimationName")) == m.clip { m.fraction } else { 0.0 } }
+    if c == key("HealthDynamicMaterialFloatDriver") || c == key("SpellRankIntDriver") || c == key("AbilityResourceDynamicMaterialFloatDriver") { return 1.0 }
+    if c == key("VelocityDynamicMaterialFloatDriver") { return if m.clip_name.starts_with("run") { 340.0 } else { 0.0 } }
+    if c == key("LerpMaterialDriver") { return if holds(d, get(d, st, "mBoolDriver"), m) { get_num(d, st, "mOnValue", 1.0) } else { get_num(d, st, "mOffValue", 0.0) } }
+    if c == key("FloatGraphMaterialDriver") { return curve_in(d, get(d, st, "graph")).at(amount(d, get(d, st, "driver"), m)).x }
+    if c == key("SineMaterialDriver") { return get_num(d, st, "mBias", 0.0) }
+    if c == key("RemapFloatMaterialDriver") {
+        let lo = get_num(d, st, "mMinValue", 0.0)
+        let hi = get_num(d, st, "mMaxValue", 1.0)
+        let t = if hi != lo { std.f32.clamp((amount(d, get(d, st, "mDriver"), m) - lo) / (hi - lo), 0.0, 1.0) } else { 0.0 }
+        let a = get_num(d, st, "mOutputMinValue", 0.0)
+        return a + (get_num(d, st, "mOutputMaxValue", 1.0) - a) * t
+    }
+    if c == key("MaxMaterialDriver") || c == key("MinMaterialDriver") {
+        let best: Option<f32> = .None
+        for x in items(d, get(d, st, "mDrivers")) { let a = amount(d, x, m); best = match best { .None => .Some(a), .Some(b) => .Some(if c == key("MaxMaterialDriver") { a.max(b) } else { a.min(b) }) } }
+        return best ?? 0.0
+    }
+    if c == key("SwitchMaterialDriver") || c == key("BlendingSwitchMaterialDriver") { return color_from(d, v, splat(0.0), m).x }
+    if holds(d, v, m) && c != 0 { 1.0 } else { 0.0 }
+}
+fn curve_in(d: [u8], v: Val) -> Curve {
+    let c = Curve { base: splat(0.0), times: [], vals: [], odds: [], set: true }
+    let st = sub(d, v)
+    for x in items(d, get(d, st, "times")) { c.times.push(num(d, x, 0.0)) }
+    for x in items(d, get(d, st, "values")) { c.vals.push(vec_val(d, x, splat(0.0))) }
+    if c.vals.len() != c.times.len() { c.vals.clear(); c.times.clear() }
+    c
+}
+
+/// The value a material parameter takes from its driver.
+pub fn color_from(d: [u8], v: Val, other: V4, m: Mood) -> V4 {
+    let c = sub_class(d, v)
+    let st = sub(d, v)
+    let zero = v4(0.0, 0.0, 0.0, 0.0)
+    if c == key("Float4LiteralMaterialDriver") { return get_vec(d, st, "value", zero) }
+    if c == key("SpecificColorMaterialDriver") { return get_vec(d, st, "mColor", WHITE) }
+    if c == key("ColorChooserMaterialDriver") { return get_vec(d, st, if holds(d, get(d, st, "mBoolDriver"), m) { "mColorOn" } else { "mColorOff" }, zero) }
+    if c == key("LerpVec4LogicDriver") { return get_vec(d, st, if holds(d, get(d, st, "BoolDriver"), m) { "OnValue" } else { "OffValue" }, zero) }
+    if c == key("ColorGraphMaterialDriver") { return curve_in(d, get(d, st, "colors")).at(amount(d, get(d, st, "driver"), m)) }
+    if c == key("SwitchMaterialDriver") || c == key("BlendingSwitchMaterialDriver") {
+        for x in items(d, get(d, st, "mElements")) { let e = sub(d, x); if holds(d, get(d, e, "mCondition"), m) { return color_from(d, get(d, e, "mValue"), other, m) } }
+        return color_from(d, get(d, st, "mDefaultValue"), other, m)
+    }
+    for known in ["FloatLiteralMaterialDriver", "LerpMaterialDriver", "FloatGraphMaterialDriver", "RemapFloatMaterialDriver", "MaxMaterialDriver", "MinMaterialDriver", "BuffCounterDynamicMaterialFloatDriver", "AnimationFractionDynamicMaterialFloatDriver", "SineMaterialDriver", "HasBuffDynamicMaterialBoolDriver", "HasGearDynamicMaterialBoolDriver"] { if c == key(known) { return splat(amount(d, v, m)) } }
+    other
+}
+
+/// A buff or upgrade this skin reacts to, offered as a switch.
+pub struct Form { key: u32, more: Vec<u32>, name: str, stacks: f32, gear: bool, slot: u8, on: bool }
+
+/// Which ability a buff belongs to, from names like "AhriR" or "KaynRAbility": q, w, e, r, p or 0.
+fn slot_of(name: str, alias: str) -> u8 {
+    let n = std.text.ascii_lower_str(name)
+    let a = std.text.ascii_lower_str(alias)
+    let b: [u8] = name
+    let at = a.len()
+    if !n.starts_with(a) || at >= b.len() { return 0 }
+    let c = b[at]
+    let next: u8 = if at + 1 < b.len() { b[at + 1] } else { 0 }
+    if next >= 'a' && next <= 'z' { return if n.contains("passive") { 'p' } else { 0 } }
+    match c { 'Q' => 'q', 'W' => 'w', 'E' => 'e', 'R' => 'r', 'P' => 'p', _ => 0 }
+}
+
+/// A set of effects and body parts that shows while its condition holds.
+pub struct Aura { file: u64, when: Val, effects: Vec<(u32, u32, u32)>, show: Vec<u32>, hide: Vec<u32>, on: bool }
+
+/// Collects every buff and upgrade mentioned below a value.
+fn find_forms(d: [u8], v: Val, mut out: Vec<(u32, str, f32, bool)>) {
+    if v.ty == 0x82 || v.ty == 0x83 {
+        let st = sub(d, v)
+        if st == 0 { return }
+        let c = u32_at(d, v.at)
+        if c == key("HasBuffDynamicMaterialBoolDriver") || c == key("BuffCounterDynamicMaterialFloatDriver") { note_form(mut out, buff_key(d, st), text(d, get(d, st, "mScriptName")), 1.0, false) }
+        if c == key("HasGearDynamicMaterialBoolDriver") { let g = get_num(d, st, "mGearIndex", 0.0); note_form(mut out, g.to_u32() + 1, "", g, true) }
+        if c == key("FloatComparisonMaterialDriver") {
+            let a = get(d, st, "mValueA")
+            let b = get(d, st, "mValueB")
+            if sub_class(d, a) == key("BuffCounterDynamicMaterialFloatDriver") { let s = sub(d, a); note_form(mut out, buff_key(d, s), text(d, get(d, s, "mScriptName")), get_num(d, sub(d, b), "mValue", 1.0), false) }
+        }
+        let p = st + 2
+        for _i in 0..u16_at(d, st).to_u64() {
+            let ty = u8_at(d, p + 4)
+            find_forms(d, Val { ty, at: p + 5 }, mut out)
+            p = skip(d, ty, p + 5)
+            if p >= d.len() { break }
+        }
+    } else if v.ty == 0x80 || v.ty == 0x81 || v.ty == 0x85 {
+        let inner = u8_at(d, v.at)
+        if inner == 0x82 || inner == 0x83 || inner == 0x85 { for x in items(d, v) { find_forms(d, x, mut out) } }
+    }
+}
+fn note_form(mut out: Vec<(u32, str, f32, bool)>, k: u32, move name: str, stacks: f32, gear: bool) {
+    if k == 0 { return }
+    for i in 0..out.len() { if out[i].0 == k && out[i].3 == gear { if stacks > out[i].2 { out[i].2 = stacks }; return } }
+    out.push((k, move name, stacks, gear))
+}
+
+/// Reads the skin's conditional effects and lists the forms it can take.
+pub fn Scene.read_auras(mut s: Scene, d: [u8], file: u64, at: u64, alias: str) {
+    let found: Vec<(u32, str, f32, bool)> = []
+    for x in items(d, get(d, at, "PersistentEffectConditions")) {
+        let st = sub(d, x)
+        if st == 0 { continue }
+        let when = get(d, st, "OwnerCondition")
+        if when.ty == 255 { continue }
+        find_forms(d, when, mut found)
+        let a = Aura { file, when, effects: [], show: hashes(d, get(d, st, "SubmeshesToShow")), hide: hashes(d, get(d, st, "SubmeshesToHide")), on: false }
+        for y in items(d, get(d, st, "PersistentVfxs")) { let q = sub(d, y); a.effects.push((hash32(d, get(d, q, "effectKey")), key(text(d, get(d, q, "boneName"))), key(text(d, get(d, q, "targetBoneName"))))) }
+        s.auras.push(move a)
+    }
+    let mat = key("StaticMaterialDef")
+    for l in s.mat_src {
+        let .Some(o) = s.props.find(l.0) else { continue }
+        if o.cls != mat { continue }
+        let f: [u8] = s.props.files[o.file.to_u64()]
+        find_forms(f, material_field(f, o.at, "dynamicMaterial"), mut found)
+    }
+    let low = std.text.ascii_lower_str(alias)
+    for f in found {
+        let name = if f.1.len() > 0 { f.1.clone() } else { s.name_of(f.0) }
+        // Buffs from other champions (stuns, revives) aren't forms of this skin.
+        if !f.3 && !std.text.ascii_lower_str(name).starts_with(low) && !name.starts_with("0x") { continue }
+        let slot = slot_of(name, alias)
+        let resting = std.text.ascii_lower_str(name).contains("idle")
+        if f.3 { name = "Upgrade ${f.2.to_u32() + 1}" }
+        if f.3 && s.gears.len() > 0 { continue }
+        // The same buff can appear by hash and by script name.
+        let twin: i64 = -1
+        for i in 0..s.forms.len() { if s.forms[i].name == name && !f.3 { twin = i.to_i64() } }
+        if twin >= 0 { s.forms[twin.to_u64()].more.push(f.0); continue }
+        s.forms.push(Form { key: f.0, more: [], name: move name, stacks: f.2, gear: f.3, slot, on: resting || (f.3 && f.2 == 0.0) })
+    }
+    s.forms.sort_by { a, b => if a.gear != b.gear { if a.gear { .Less } else { .Greater } } else if a.gear { a.key.cmp(b.key) } else { a.name.cmp(b.name) } }
+    if s.gears.len() > 0 {
+        // Most skins start plain and grow into their upgrades; some need the first one to be complete.
+        let first = false
+        if s.props.find(s.gears[0]) is .Some(o) { let g: [u8] = s.props.files[o.file.to_u64()]; for h in hashes(g, get(g, get_sub(g, o.at, "mGearData"), "mCharacterSubmeshesToShow")) { if s.born_hidden.contains(h) { first = true } } }
+        s.forms.push(Form { key: 0, more: [], name: "Base", stacks: -1.0, gear: true, slot: 0, on: !first })
+        for i in 0..s.gears.len() { s.forms.push(Form { key: i.to_u32() + 1, more: [], name: "Upgrade ${i + 1}", stacks: i.to_f32(), gear: true, slot: 0, on: i == 0 && first }) }
+    }
+    let gears: u64 = 0
+    for f in s.forms { if f.gear { gears += 1 } }
+    if gears == 1 && s.forms[0].stacks == 0.0 { s.forms.retain { f => !f.gear } }
+}
+
+/// The ability an animation belongs to, so its form switches on by itself.
+fn slot_of_clip(n: str) -> u8 {
+    if n.contains("spell1") { 'q' } else if n.contains("spell2") { 'w' } else if n.contains("spell3") { 'e' } else if n.contains("spell4") || n.starts_with("ult") || n.contains("_ult") { 'r' } else { 0 }
+}
+
+/// Works out what is active now. Returns whether buffs, upgrade or animation changed.
+fn Scene.feel(mut s: Scene) -> bool {
+    let m = Mood.new()
+    if s.motion >= 0 {
+        let c = s.motions[s.motion.to_u64()]
+        m.clip = c.hash
+        m.clip_name = c.lower.clone()
+    }
+    if s.gears.len() > 0 { m.gear = -1.0 }
+    m.fraction = if s.clip.length > 0.0 { (s.time / s.clip.length).min(1.0) } else { 0.0 }
+    let slot = slot_of_clip(m.clip_name)
+    for f in s.forms {
+        if f.gear { if f.on { m.gear = f.stacks } } else if f.on || (f.slot != 0 && f.slot == slot) { m.buffs.push((f.key, f.stacks)); for k in f.more { m.buffs.push((k, f.stacks)) } }
+    }
+    if s.model is .Some(x) { for p in x.parts { if s.shown(p) { m.seen.push(p.hash) } } }
+    let same = m.clip == s.mood.clip && m.gear == s.mood.gear && m.buffs.len() == s.mood.buffs.len()
+    if same { for i in 0..m.buffs.len() { if m.buffs[i].0 != s.mood.buffs[i].0 { same = false } } }
+    s.mood = move m
+    !same
+}
+
+/// Brings auras, body parts and materials in line with the current mood.
+pub fn Scene.settle(mut s: Scene) needs { Win } {
+    if s.feel() {
+        for i in 0..s.mat_src.len() { let l = s.mat_src[i]; if s.read_material(l.0, l.1) is .Some(m) { s.mats[i] = move m } }
+        s.dirty = true
+    }
+    for i in 0..s.auras.len() {
+        let on = holds(s.props.files[s.auras[i].file], s.auras[i].when, s.mood) && s.show_fx
+        if on == s.auras[i].on { continue }
+        s.auras[i].on = on
+        s.dirty = true
+        let tag = 100 + i.to_u32()
+        for q in mut s.systems { if q.tag == tag { q.ending = true } }
+        if on && s.solo < 0 { for e in s.auras[i].effects.clone() { let h = s.keys.lookup(e.0) ?? e.0; s.spawn(h, e.1, e.2, tag, 1000000.0) } }
+    }
+}
+pub fn Scene.switch_form(mut s: Scene, i: u64) needs { Win } {
+    if s.forms[i].gear { let was = s.forms[i].on; for f in mut s.forms { if f.gear { f.on = false } }; if !was { s.forms[i].on = true } else { for f in mut s.forms { if f.gear && f.stacks <= 0.0 && f.key < 2 { f.on = f.stacks < 0.0 || s.gears.len() == 0 } } }; s.wear() } else { s.forms[i].on = !s.forms[i].on }
+    s.settle()
+}
+/// Whether a form shows now, by hand or because the animation belongs to it.
+pub fn Scene.active(s: Scene, f: Form) -> bool { if f.gear { f.on } else { s.mood.stacks(f.key) > 0.0 } }
+
+/// Puts on the chosen upgrade: its textures, materials, body parts, idle effects and effect set.
+pub fn Scene.wear(mut s: Scene) needs { Win } {
+    let pick: u64 = 1000
+    for f in s.forms { if f.gear && f.on && f.stacks >= 0.0 { pick = f.stacks.to_u64() } }
+    s.keys = s.own_keys.clone()
+    s.standing = s.own_standing.clone()
+    s.gear_show.clear()
+    s.gear_hide.clear()
+    let tex: Vec<(u32, u32, i32)> = []
+    if pick < s.gears.len() {
+        if s.props.find(s.gears[pick]) is .Some(o) {
+            let d = s.props.files[o.file.to_u64()].clone()
+            let g = get_sub(d, o.at, "mGearData")
+            s.gear_show = hashes(d, get(d, g, "mCharacterSubmeshesToShow"))
+            s.gear_hide = hashes(d, get(d, g, "mCharacterSubmeshesToHide"))
+            for p in pairs(d, get(d, get_sub(d, g, "mVFXResourceResolver"), "resourceMap")) { s.keys.insert(hash32(d, p.0), hash32(d, p.1)) }
+            if flag(d, g, "EnableOverrideIdleEffects") {
+                s.standing.clear()
+                for x in items(d, get(d, g, "OverrideIdleEffects")) { let q = sub(d, x); s.standing.push((hash32(d, get(d, q, "effectKey")), key(text(d, get(d, q, "boneName"))), key(text(d, get(d, q, "targetBoneName"))))) }
+            }
+            let mesh = get_sub(d, g, "skinMeshProperties")
+            let base = file_ref(d, get(d, mesh, "texture"))
+            let all = s.add_material(hash32(d, get(d, mesh, "Material")), base)
+            // An upgrade that shows parts of its own dresses only those; part 0 stands for the whole body.
+            if base != 0 || all >= 0 {
+                let t = s.image(base)
+                if s.gear_show.len() == 0 { tex.push((0, t, all)) }
+                for p in s.gear_show { tex.push((p, t, all)) }
+            }
+            for x in items(d, get(d, mesh, "materialOverride")) {
+                let q = sub(d, x)
+                let h = file_ref(d, get(d, q, "texture"))
+                let k = s.add_material(hash32(d, get(d, q, "Material")), if h != 0 { h } else { base })
+                tex.push((key(text(d, get(d, q, "submesh"))), s.image(h), k))
+            }
+        }
+    }
+    let held = std.mem.take(mut s.model)
+    if held is .Some(x) {
+        let m = x
+        for p in mut m.parts {
+            p.tex = p.own_tex
+            p.mat = p.own_mat
+            for t in tex { if (t.0 == 0 && !p.special) || t.0 == p.hash { if t.1 != 0 { p.tex = t.1 }; if t.1 != 0 || t.2 >= 0 { p.mat = t.2 } } }
+        }
+        s.model = .Some(move m)
+    }
+    s.systems.clear()
+    s.start()
+    s.settle()
+    s.cues(-1.0, 0.0)
+    s.dirty = true
+}

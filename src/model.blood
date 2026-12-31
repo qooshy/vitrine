@@ -1,0 +1,494 @@
+namespace vitrine
+
+pub struct Part { name: str, hash: u32, gloss: u32, first: u32, count: u32, base: u32, tex: u32, mat: i32, own_tex: u32, own_mat: i32, special: bool, on: bool, base_on: bool, lo: V3, hi: V3 }
+pub struct Joint { name: str, fnv: u32, elf: u32, parent: i32, pos: V3, rot: V4, size: V3, inv: M34 }
+
+/// A skinned mesh on the GPU with the skeleton that moves it.
+pub struct Model {
+    vb: u32
+    ib: u32
+    stride: u32
+    parts: Vec<Part>
+    joints: Vec<Joint>
+    influences: Vec<u16>
+    tris: u32
+}
+
+fn fixed_text(d: [u8], at: u64, cap: u64) -> str {
+    let n: u64 = 0
+    while n < cap && u8_at(d, at + n) != 0 { n += 1 }
+    if at + n > d.len() { return "" }
+    std.text.from_utf8_lossy(d[at..at + n])
+}
+pub fn vec3_at(d: [u8], at: u64) -> V3 { v3(f32_at(d, at), f32_at(d, at + 4), f32_at(d, at + 8)) }
+pub fn vec4_at(d: [u8], at: u64) -> V4 { v4(f32_at(d, at), f32_at(d, at + 4), f32_at(d, at + 8), f32_at(d, at + 12)) }
+
+/// Reads a `.skn` mesh. The vertices go to the GPU untouched: the shader reads the file's own layout.
+pub fn load_skn(d: [u8]) -> Model needs { Win } fails { Bad } {
+    if u32_at(d, 0) != 0x0011_2233 { fail Bad { why: "Not a skinned mesh" } }
+    let major = u16_at(d, 4)
+    let parts: Vec<Part> = []
+    let at: u64 = 8
+    if major > 0 {
+        let n = u32_at(d, at)
+        at += 4
+        for _i in 0..n {
+            let name = fixed_text(d, at, 64)
+            parts.push(Part { hash: key(name), name: move name, first: u32_at(d, at + 72), count: u32_at(d, at + 76), base: u32_at(d, at + 64), gloss: 0, tex: 0, mat: -1, own_tex: 0, own_mat: -1, special: false, on: true, base_on: true, lo: ZERO, hi: ZERO })
+            at += 80
+        }
+    }
+    if major == 4 { at += 4 }
+    let ni = u32_at(d, at)
+    let nv = u32_at(d, at + 4)
+    let stride: u32 = 52
+    at += 8
+    if major == 4 { stride = u32_at(d, at); at += 48 }
+    if stride < 52 { fail Bad { why: "Unknown vertex size $stride" } }
+    if parts.len() == 0 { parts.push(Part { name: "Mesh", hash: key("mesh"), first: 0, count: ni, base: 0, gloss: 0, tex: 0, mat: -1, own_tex: 0, own_mat: -1, special: false, on: true, base_on: true, lo: ZERO, hi: ZERO }) }
+    let ve = at + ni.to_u64() * 2
+    let end = ve + nv.to_u64() * stride.to_u64()
+    if ni == 0 || nv == 0 || end > d.len() { fail Bad { why: "Damaged mesh" } }
+    for p in mut parts {
+        if p.first.to_u64() + p.count.to_u64() > ni.to_u64() { p.count = 0 }
+        // Newer meshes count each part's corners from its own first vertex, older ones from the start.
+        let low: u32 = 65535
+        for i in 0..p.count.to_u64() { low = std.num.min(low, u16_at(d, at + (p.first.to_u64() + i) * 2).to_u32()) }
+        if low >= p.base { p.base = 0 }
+        for i in 0..p.count.to_u64() {
+            let q = vec3_at(d, ve + (u16_at(d, at + (p.first.to_u64() + i) * 2).to_u64() + p.base.to_u64()) * stride.to_u64())
+            p.lo = if i == 0 { q } else { p.lo.least(q) }
+            p.hi = if i == 0 { q } else { p.hi.most(q) }
+        }
+    }
+    Model { ib: Win.buf(1, d[at..ve]), vb: Win.buf(0, d[ve..end]), stride, parts: move parts, joints: [], influences: [], tris: ni / 3 }
+}
+
+/// The hash animation files use for joint names.
+fn elf_hash(s: str) -> u32 {
+    let h: u32 = 0
+    let l = std.text.ascii_lower_str(s)
+    let b: [u8] = l
+    for c in b {
+        h = (h << 4).wrapping_add(c.to_u32())
+        let g = h & 0xf000_0000
+        if g != 0 { h ^= g >> 24 }
+        h &= ~g
+    }
+    h
+}
+
+pub fn load_skl(d: [u8], mut m: Model) fails { Bad } {
+    if u32_at(d, 4) != 0x22FD_4FC3 { fail Bad { why: "Unknown skeleton version" } }
+    let n = u16_at(d, 14).to_u64()
+    let ni = u32_at(d, 16).to_u64()
+    let jo = u32_at(d, 20).to_u64()
+    let io = u32_at(d, 28).to_u64()
+    if jo + n * 100 > d.len() || io + ni * 2 > d.len() { fail Bad { why: "Damaged skeleton" } }
+    for i in 0..n {
+        let p = jo + i * 100
+        let np = p + 96
+        let name = fixed_text(d, (np.to_i64() + i32_at(d, np).to_i64()).to_u64(), 128)
+        let inv = trs(vec3_at(d, p + 56), vec4_at(d, p + 80), vec3_at(d, p + 68))
+        let parent = u16_at(d, p + 4).to_i16().to_i32()
+        if parent >= i.to_i32() { parent = -1 }
+        m.joints.push(Joint { fnv: key(name), elf: elf_hash(name), name: move name, parent, pos: vec3_at(d, p + 16), size: vec3_at(d, p + 28), rot: vec4_at(d, p + 40), inv })
+    }
+    for i in 0..ni { m.influences.push(u16_at(d, io + i * 2)) }
+}
+
+pub fn Model.release(m: Model) needs { Win } {
+    Win.free(0, m.vb)
+    Win.free(0, m.ib)
+}
+pub fn Model.joint(m: Model, hash: u32) -> Option<u64> {
+    if hash == 0 { return .None }
+    m.joints.find_index { j => j.fnv == hash }
+}
+
+fn at_least_one(x: u32) -> u32 { if x == 0 { 1 } else { x } }
+
+/// Uploads a `.tex` or `.dds` image as is; the GPU decodes the block compression. 0 when unsupported.
+pub fn load_tex(d: [u8]) -> u32 needs { Win } {
+    let off: Vec<u32> = []
+    let magic = u32_at(d, 0)
+    if magic == 0x0058_4554 {
+        let w = u16_at(d, 4).to_u32()
+        let h = u16_at(d, 6).to_u32()
+        let f = u8_at(d, 9)
+        let fmt: u32 = match f { 10 => 1, 11 | 12 => 3, 20 => 4, 13 => 7, 14 => 5, _ => 0 }
+        if fmt == 0 || w == 0 || h == 0 { return 0 }
+        let mips: u32 = 1
+        if u8_at(d, 11) & 1 != 0 { while (w >> mips) > 0 || (h >> mips) > 0 { mips += 1 } }
+        // The file stores the smallest level first.
+        let end = d.len().to_u32()
+        for i in 0..mips {
+            let mw = at_least_one(w >> i)
+            let mh = at_least_one(h >> i)
+            let size = if fmt == 4 { mw * mh * 4 } else { ((mw + 3) / 4) * ((mh + 3) / 4) * (if fmt == 1 { 8 } else { 16 }) }
+            if size + 12 > end { return 0 }
+            end -= size
+            off.push(end)
+        }
+        return Win.tex(w, h, fmt, mips, off, d)
+    }
+    if magic == 0x2053_4444 && u32_at(d, 112) & 0x200 != 0 && d.len() > 128 {
+        let cc = u32_at(d, 84)
+        return Win.cube(u32_at(d, 16), if cc == 0x3154_5844 { 1 } else if cc == 0x3554_5844 { 3 } else { 4 }, at_least_one(u32_at(d, 28)), d[128..])
+    }
+    if magic == 0x2053_4444 {
+        let h = u32_at(d, 12)
+        let w = u32_at(d, 16)
+        let cc = u32_at(d, 84)
+        let fmt: u32 = if cc == 0x3154_5844 { 1 } else if cc == 0x3354_5844 { 2 } else if cc == 0x3554_5844 { 3 } else if u32_at(d, 88) == 32 { 4 } else { 0 }
+        if fmt == 0 { return 0 }
+        off.push(128)
+        return Win.tex(w, h, fmt, 1, off, d)
+    }
+    0
+}
+
+/// Three key lists (rotation, position, size) for one joint, as ranges in the clip's key arrays.
+@derive(Copy)
+pub struct Track { elf: u32, start: [u32; 3], count: [u32; 3] }
+
+pub struct Clip {
+    length: f32
+    fps: f32
+    tracks: Vec<Track>
+    times: Vec<f32>
+    vals: Vec<V4>
+    /// Track number per joint, or -1.
+    map: Vec<i32>
+}
+pub fn Clip.empty() -> Clip { Clip { length: 0.0, fps: 30.0, tracks: [], times: [], vals: [], map: [] } }
+
+/// A unit quaternion in 48 bits: the largest part is left out and 15 bits keep each of the others.
+fn quat48(d: [u8], at: u64) -> V4 {
+    let b = u16_at(d, at).to_u64() | u16_at(d, at + 2).to_u64() << 16 | u16_at(d, at + 4).to_u64() << 32
+    let k: f32 = 1.414_213_5 / 32767.0
+    let x = ((b >> 30) & 0x7fff).to_f32() * k - 0.707_106_77
+    let y = ((b >> 15) & 0x7fff).to_f32() * k - 0.707_106_77
+    let z = (b & 0x7fff).to_f32() * k - 0.707_106_77
+    let w = (1.0 - x * x - y * y - z * z).max(0.0).sqrt()
+    match (b >> 45) & 3 { 0 => v4(w, x, y, z), 1 => v4(x, w, y, z), 2 => v4(x, y, w, z), _ => v4(x, y, z, w) }
+}
+fn unpack3(d: [u8], at: u64, lo: V3, hi: V3) -> V4 {
+    let k: f32 = 1.0 / 65535.0
+    v4(lo.x + (hi.x - lo.x) * u16_at(d, at).to_f32() * k, lo.y + (hi.y - lo.y) * u16_at(d, at + 2).to_f32() * k, lo.z + (hi.z - lo.z) * u16_at(d, at + 4).to_f32() * k, 0.0)
+}
+fn same4(a: V4, b: V4) -> bool { a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
+
+/// Adds one channel sampled at every frame, dropping repeats inside constant runs.
+fn push_channel(mut c: Clip, vals: [V4], dt: f32) -> (u32, u32) {
+    let start = c.times.len().to_u32()
+    let n = vals.len()
+    for i in 0..n {
+        if i > 0 && i + 1 < n && same4(vals[i], vals[i - 1]) && same4(vals[i], vals[i + 1]) { continue }
+        c.times.push(i.to_f32() * dt)
+        c.vals.push(vals[i])
+    }
+    (start, c.times.len().to_u32() - start)
+}
+
+pub fn load_anm(d: [u8]) -> Clip fails { Bad } {
+    let c = Clip.empty()
+    if u32_at(d, 0) != 0x3264_3372 { fail Bad { why: "Not an animation" } }
+    let kind = u32_at(d, 4)
+    let version = u32_at(d, 8)
+    let base: u64 = 12
+    if kind == 0x6d6e_6163 {
+        let nj = u32_at(d, 24).to_u64()
+        let nf = u32_at(d, 28).to_u64()
+        c.length = f32_at(d, 36)
+        c.fps = f32_at(d, 40)
+        let tlo = vec3_at(d, 68)
+        let thi = vec3_at(d, 80)
+        let slo = vec3_at(d, 92)
+        let shi = vec3_at(d, 104)
+        let frames = base + u32_at(d, 116).to_u64()
+        let hashes = base + u32_at(d, 124).to_u64()
+        if frames + nf * 10 > d.len() || hashes + nj * 4 > d.len() || nj > 4096 { fail Bad { why: "Damaged animation" } }
+        // Keys are mixed across joints in time order: count, lay out, then fill.
+        let counts: Vec<u32> = Vec.filled(nj * 3, 0)
+        for i in 0..nf {
+            let w = u16_at(d, frames + i * 10 + 2).to_u64()
+            let s = (w & 0x3fff) * 3 + (w >> 14)
+            if w >> 14 < 3 && s < counts.len() { counts[s] += 1 }
+        }
+        let next: Vec<u32> = []
+        let total: u32 = 0
+        for n in counts { next.push(total); total += n }
+        for j in 0..nj { c.tracks.push(Track { elf: u32_at(d, hashes + j * 4), start: [next[j * 3], next[j * 3 + 1], next[j * 3 + 2]], count: [counts[j * 3], counts[j * 3 + 1], counts[j * 3 + 2]] }) }
+        c.times = Vec.filled(total.to_u64(), 0.0)
+        c.vals = Vec.filled(total.to_u64(), WHITE)
+        for i in 0..nf {
+            let p = frames + i * 10
+            let w = u16_at(d, p + 2).to_u64()
+            let s = (w & 0x3fff) * 3 + (w >> 14)
+            if w >> 14 >= 3 || s >= counts.len() { continue }
+            let at = next[s].to_u64()
+            next[s] += 1
+            c.times[at] = u16_at(d, p).to_f32() / 65535.0 * c.length
+            c.vals[at] = match w >> 14 { 0 => quat48(d, p + 4), 1 => unpack3(d, p + 4, tlo, thi), _ => unpack3(d, p + 4, slo, shi) }
+        }
+        return c
+    }
+    if kind != 0x646d_6e61 { fail Bad { why: "Unknown animation type" } }
+    if version == 3 {
+        let nt = u32_at(d, 16).to_u64()
+        let nf = u32_at(d, 20).to_u64()
+        c.fps = u32_at(d, 24).to_f32().max(1.0)
+        c.length = nf.to_f32() / c.fps
+        if 28 + nt * (36 + nf * 28) > d.len() { fail Bad { why: "Damaged animation" } }
+        for t in 0..nt {
+            let p = 28 + t * (36 + nf * 28)
+            let r: Vec<V4> = []
+            let m: Vec<V4> = []
+            for f in 0..nf {
+                r.push(vec4_at(d, p + 36 + f * 28))
+                m.push(vec4_at(d, p + 52 + f * 28))
+            }
+            let a = push_channel(mut c, r, 1.0 / c.fps)
+            let b = push_channel(mut c, m, 1.0 / c.fps)
+            c.tracks.push(Track { elf: elf_hash(fixed_text(d, p, 32)), start: [a.0, b.0, 0], count: [a.1, b.1, 0] })
+        }
+        return c
+    }
+    if version != 4 && version != 5 { fail Bad { why: "Unknown animation version $version" } }
+    let nt = u32_at(d, 28).to_u64()
+    let nf = u32_at(d, 32).to_u64()
+    let dt = f32_at(d, 36)
+    let hashes = base + u32_at(d, 40).to_u64()
+    let vecs = base + u32_at(d, 52).to_u64()
+    let quats = base + u32_at(d, 56).to_u64()
+    let frames = base + u32_at(d, 60).to_u64()
+    let each: u64 = if version == 4 { 12 } else { 6 }
+    if nt > 4096 || nf > 100000 || frames + nt * nf * each > d.len() { fail Bad { why: "Damaged animation" } }
+    c.fps = if dt > 0.0 { 1.0 / dt } else { 30.0 }
+    c.length = nf.to_f32() * dt
+    for t in 0..nt {
+        let r: Vec<V4> = Vec.with_capacity(nf)
+        let m: Vec<V4> = Vec.with_capacity(nf)
+        let s: Vec<V4> = Vec.with_capacity(nf)
+        for f in 0..nf {
+            let p = frames + (f * nt + t) * each + (if version == 4 { 4 } else { 0 })
+            m.push(vec4_at(d, vecs + u16_at(d, p).to_u64() * 12))
+            s.push(vec4_at(d, vecs + u16_at(d, p + 2).to_u64() * 12))
+            let q = u16_at(d, p + 4).to_u64()
+            r.push(if version == 4 { vec4_at(d, quats + q * 16) } else { quat48(d, quats + q * 6) })
+            // Only x, y and z belong to these; the fourth read is the next entry.
+            m[f].w = 0.0
+            s[f].w = 0.0
+        }
+        let a = push_channel(mut c, r, dt)
+        let b = push_channel(mut c, m, dt)
+        let e = push_channel(mut c, s, dt)
+        c.tracks.push(Track { elf: if version == 4 { u32_at(d, frames + t * 12) } else { u32_at(d, hashes + t * 4) }, start: [a.0, b.0, e.0], count: [a.1, b.1, e.1] })
+    }
+    c
+}
+
+pub fn Clip.bind(mut c: Clip, m: Model) {
+    c.map.clear()
+    for j in m.joints {
+        let at: i32 = -1
+        for i in 0..c.tracks.len() { if c.tracks[i].elf == j.elf { at = i.to_i32(); break } }
+        c.map.push(at)
+    }
+}
+
+fn Clip.sample(c: Clip, start: u32, count: u32, t: f32, turn: bool) -> V4 {
+    let s = start.to_u64()
+    let lo: u64 = s
+    let hi = s + count.to_u64() - 1
+    let last = hi
+    if t <= c.times[lo] { return c.vals[lo] }
+    if t >= c.times[hi] { return c.vals[hi] }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if c.times[mid] <= t { lo = mid } else { hi = mid }
+    }
+    let span = c.times[hi] - c.times[lo]
+    let u = if span > 0.0 { (t - c.times[lo]) / span } else { 0.0 }
+    let a = c.vals[lo]
+    let b = c.vals[hi]
+    if turn { return nlerp(a, b, u) }
+    // Positions and sizes follow a Catmull-Rom curve through the neighbouring keys.
+    let p = if lo > s { lo - 1 } else { lo }
+    let n = if hi < last { hi + 1 } else { hi }
+    let ka = if c.times[hi] > c.times[p] { span / (c.times[hi] - c.times[p]) } else { 0.0 }
+    let kb = if c.times[n] > c.times[lo] { span / (c.times[n] - c.times[lo]) } else { 0.0 }
+    let u2 = u * u
+    let u3 = u2 * u
+    let h1 = 2.0 * u3 - 3.0 * u2 + 1.0
+    let h2 = (u3 - 2.0 * u2 + u) * ka
+    let h3 = 3.0 * u2 - 2.0 * u3
+    let h4 = (u3 - u2) * kb
+    let z = c.vals[p]
+    let e = c.vals[n]
+    v4(a.x * h1 + (b.x - z.x) * h2 + b.x * h3 + (e.x - a.x) * h4, a.y * h1 + (b.y - z.y) * h2 + b.y * h3 + (e.y - a.y) * h4, a.z * h1 + (b.z - z.z) * h2 + b.z * h3 + (e.z - a.z) * h4, 0.0)
+}
+
+/// Joint `who` takes the place of joint `to` while a snap is active.
+@derive(Copy)
+pub struct Snap { who: u32, to: u32, from: f32, until: f32 }
+
+/// Computes every joint's world transform and the matrices the vertex shader needs.
+pub fn pose(m: Model, c: Clip, t: f32, snaps: [Snap], root: M34, mut world: Vec<M34>, mut rows: Vec<f32>) {
+    world.clear()
+    rows.clear()
+    let locals: Vec<M34> = Vec.with_capacity(m.joints.len())
+    for i in 0..m.joints.len() {
+        let j = m.joints[i]
+        let pos = j.pos
+        let rot = j.rot
+        let sz = j.size
+        let k = if i < c.map.len() { c.map[i] } else { -1 }
+        if k >= 0 {
+            let tr = c.tracks[k.to_u64()]
+            if tr.count[0] > 0 { rot = unit4(c.sample(tr.start[0], tr.count[0], t, true)) }
+            if tr.count[1] > 0 { pos = c.sample(tr.start[1], tr.count[1], t, false).xyz() }
+            if tr.count[2] > 0 { sz = c.sample(tr.start[2], tr.count[2], t, false).xyz() }
+        }
+        let l = trs(pos, rot, sz)
+        locals.push(l)
+        world.push(if j.parent >= 0 { world[j.parent.to_u64()].then_local(l) } else { root.then_local(l) })
+    }
+    for s in snaps {
+        if t < s.from || t > s.until { continue }
+        let .Some(a) = m.joint(s.who) else { continue }
+        let .Some(b) = m.joint(s.to) else { continue }
+        let moved: Vec<bool> = Vec.filled(world.len(), false)
+        world[a] = world[b]
+        moved[a] = true
+        for i in a + 1..world.len() {
+            let p = m.joints[i].parent
+            if p >= 0 && moved[p.to_u64()] { world[i] = world[p.to_u64()].then_local(locals[i]); moved[i] = true }
+        }
+    }
+    for i in m.influences {
+        let r = if i.to_u64() < world.len() { world[i.to_u64()].then_local(m.joints[i.to_u64()].inv) } else { root }
+        push4(mut rows, r.a)
+        push4(mut rows, r.b)
+        push4(mut rows, r.c)
+    }
+    if m.influences.len() == 0 { push4(mut rows, root.a); push4(mut rows, root.b); push4(mut rows, root.c) }
+}
+
+/// Turns a skinned particle mesh into a static one in its rest pose.
+fn rest_pose(d: [u8]) -> Solid needs { Win } fails { Bad } {
+    let major = u16_at(d, 4)
+    let at: u64 = 8
+    if major > 0 { at = 12 + u32_at(d, 8).to_u64() * 80 }
+    if major == 4 { at += 4 }
+    let ni = u32_at(d, at).to_u64()
+    let nv = u32_at(d, at + 4).to_u64()
+    let stride: u64 = if major == 4 { u32_at(d, at + 8).to_u64() } else { 52 }
+    at += if major == 4 { 56 } else { 8 }
+    let ve = at + ni * 2
+    if ni == 0 || ve + nv * stride > d.len() { fail Bad { why: "Damaged mesh" } }
+    let out: Vec<u8> = Vec.with_capacity_u8(nv * 36)
+    for i in 0..nv {
+        let p = ve + i * stride
+        out.push_bytes(d[p..p + 12])
+        out.push_bytes(d[p + 44..p + 52])
+        out.push_bytes(d[p + 32..p + 44])
+        if stride >= 56 { out.push_bytes(d[p + 52..p + 56]) } else { out.push_u32_le(0xffff_ffff) }
+    }
+    let index = Vec.with_capacity_u8(ni * 2)
+    index.push_bytes(d[at..ve])
+    if major > 0 {
+        for i in 0..u32_at(d, 8).to_u64() {
+            let r = 12 + i * 80
+            let start = u32_at(d, r + 64)
+            let first = u32_at(d, r + 72).to_u64()
+            let n = u32_at(d, r + 76).to_u64()
+            let low: u32 = 65535
+            for k in first..first + n { low = std.num.min(low, u16_at(d, at + k * 2).to_u32()) }
+            if low >= start || first + n > ni { continue }
+            for k in first..first + n { index.put_u16_le(k * 2, (u16_at(d, at + k * 2).to_u32() + start).to_u16()) }
+        }
+    }
+    Solid { vb: Win.buf(0, out), ib: Win.buf(1, index), count: ni.to_u32() }
+}
+
+/// Corner positions of a particle mesh, for emitters that spawn on its surface.
+pub fn mesh_points(d: [u8]) -> Vec<V3> {
+    let out: Vec<V3> = []
+    if u32_at(d, 0) != 0x3264_3372 || u32_at(d, 4) != 0x6873_654d { return out }
+    let at: u64 = if u16_at(d, 8) == 3 || u16_at(d, 10) == 3 { 180 } else { 176 }
+    for i in 0..u32_at(d, 140).to_u64() { if at + i * 12 + 12 <= d.len() { out.push(vec3_at(d, at + i * 12)) } }
+    out
+}
+
+/// A static mesh for particles: 8 floats per corner (position, uv, normal).
+pub struct Solid { vb: u32, ib: u32, count: u32 }
+
+pub fn load_solid(d: [u8]) -> Solid needs { Win } fails { Bad } {
+    let v: Vec<V3> = []
+    let ix: Vec<u32> = []
+    let uv: Vec<f32> = []
+    let paint: Vec<u32> = []
+    if u32_at(d, 0) == 0x0011_2233 {
+        return rest_pose(d)?
+    }
+    if u32_at(d, 0) == 0x3264_3372 && u32_at(d, 4) == 0x6873_654d {
+        let minor = u16_at(d, 8)
+        let major = u16_at(d, 10)
+        // Files name versions 2.2 and 3.2 with either half first.
+        let ver = if major == 3 || minor == 3 { 3u16 } else { major }
+        let nv = u32_at(d, 140).to_u64()
+        let nf = u32_at(d, 144).to_u64()
+        let at: u64 = 176
+        let colors = ver == 3 && u32_at(d, 176) != 0
+        if ver == 3 { at += 4 }
+        if at + nv * 12 + nf * 100 > d.len() + 12 { fail Bad { why: "Damaged mesh" } }
+        for i in 0..nv { v.push(vec3_at(d, at + i * 12)) }
+        at += nv * 12
+        if colors { for i in 0..nv { paint.push(u32_at(d, at + i * 4)) }; at += nv * 4 }
+        at += 12
+        for i in 0..nf {
+            let p = at + i * 100
+            for k in 0..3u64 {
+                ix.push(u32_at(d, p + k * 4))
+                uv.push(f32_at(d, p + 76 + k * 4))
+                uv.push(f32_at(d, p + 88 + k * 4))
+            }
+        }
+    } else {
+        // `.sco`: the text form of the same data.
+        let s = std.text.from_utf8_lossy(d)
+        let want: u64 = 0
+        for line in s.lines() {
+            let w: Vec<str> = []
+            for x in line.replace("\t", " ").split(" ") { if x.trim().len() > 0 { w.push(x.trim()) } }
+            if w.len() == 0 { continue }
+            if w[0] == "Verts=" { want = std.num.parse_u64(w[w.len() - 1]) ?? 0; continue }
+            if w[0].starts_with("Faces") { want = 0; continue }
+            if v.len() < want && w.len() >= 3 { v.push(v3(real(w[0]), real(w[1]), real(w[2]))); continue }
+            if w.len() >= 11 && w[0] == "3" {
+                for k in 0..3u64 {
+                    ix.push((std.num.parse_u64(w[1 + k]) ?? 0).to_u32())
+                    uv.push(real(w[5 + k * 2]))
+                    uv.push(real(w[6 + k * 2]))
+                }
+            }
+        }
+    }
+    if ix.len() == 0 || ix.len() > 65535 { fail Bad { why: "Unusable particle mesh" } }
+    let out: Vec<u8> = Vec.with_capacity_u8(ix.len() * 36)
+    let index: Vec<u8> = Vec.with_capacity_u8(ix.len() * 2)
+    for i in 0..ix.len() { if ix[i].to_u64() >= v.len() { fail Bad { why: "Damaged mesh" } } }
+    for i in 0..ix.len() {
+        let t = i / 3 * 3
+        let p0 = v[ix[t].to_u64()]
+        let n = v[ix[t + 1].to_u64()].minus(p0).cross(v[ix[t + 2].to_u64()].minus(p0)).unit()
+        let p = v[ix[i].to_u64()]
+        for f in [p.x, p.y, p.z, uv[i * 2], uv[i * 2 + 1], n.x, n.y, n.z] { out.push_u32_le(f.to_bits()) }
+        out.push_u32_le(if paint.len() > 0 { paint[ix[i].to_u64()] } else { 0xffff_ffff })
+        index.push_u16_le(i.to_u16())
+    }
+    Solid { vb: Win.buf(0, out), ib: Win.buf(1, index), count: ix.len().to_u32() }
+}
+fn real(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }

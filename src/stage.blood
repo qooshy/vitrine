@@ -1,0 +1,301 @@
+namespace vitrine
+
+// Spells on stage. The game launches a spell's missile, ground area and hit from
+// its spell code, not from the animation. The spell records say which missile and
+// hit belong to a spell and how fast it flies; the rest is matched by name
+// (Champion_Skin_Q_cas, _mis, _tar ...). There is no enemy: things land at a spot ahead.
+
+pub struct Cast { name: str, slot: i32, missile: u32, hit: u32, delay: f32, trip: f32, speed: f32, range: f32, rise: f32, bone: u32 }
+
+@derive(Copy, Eq)
+pub enum Role { Cast, Tell, Fly, Beam, Hit, Blast, Area, Worn, Left, Main }
+
+@derive(Copy)
+pub struct Launch { effect: u32, role: Role, at: f32, until: f32, bone: u32, trip: f32, reach: f32, rise: f32, falls: bool }
+
+/// 0 to 3 for Q W E R, 4 basic attack, 5 critical; -1 when the animation isn't an attack or spell.
+fn spell_slot(n: str) -> i32 {
+    for w in ["_to_", "to_", "idle", "ready", "winddown", "_out", "exit", "recover", "run", "indicator", "layer", "turn", "fail"] { if n.contains(w) { return -1 } }
+    if n.contains("spell1") { 0 } else if n.contains("spell2") { 1 } else if n.contains("spell3") { 2 } else if n.contains("spell4") { 3 } else if n.contains("crit") { 5 } else if n.contains("attack") { 4 } else { -1 }
+}
+/// The number in Spell1b, Spell1_2 or Attack2; 1 when there is none.
+fn turn_of(n: str) -> u32 {
+    let rest = n.clone()
+    for w in ["spell1", "spell2", "spell3", "spell4", "crit", "attack"] { if n.contains(w) { let p = n.split(w); rest = p[p.len() - 1].clone(); break } }
+    for t in rest.split("_") {
+        if t == "2" || t == "b" || t == "02" { return 2 }
+        if t == "3" || t == "c" || t == "03" { return 3 }
+    }
+    1
+}
+fn role_of(t: str) -> Option<Role> {
+    match t {
+        "cas" | "cast" | "activate" | "swipe" | "slash" => .Some(.Cast)
+        "tell" | "gather" | "windup" | "charge" => .Some(.Tell)
+        "mis" | "missile" => .Some(.Fly)
+        "beam" | "laser" => .Some(.Beam)
+        "tar" | "hit" => .Some(.Hit)
+        "impact" | "explosion" | "explode" | "detonate" | "land" | "nova" | "shockwave" => .Some(.Blast)
+        "aoe" | "zone" | "ground" | "field" | "ring" | "wall" | "trap" => .Some(.Area)
+        "buf" | "buff" | "shield" | "aura" | "avatar" | "body" => .Some(.Worn)
+        // What a spell leaves standing: Syndra's spheres, traps, turrets.
+        "idle" | "loop" | "sphere" | "orb" | "ball" | "mine" | "totem" | "turret" => .Some(.Left)
+        _ => .None
+    }
+}
+/// Effects for others' eyes, special cases and pieces that a parent effect starts itself.
+fn is_side(t: str) -> bool {
+    for w in ["enemy", "red", "sound", "sfx", "audio", "minion", "monster", "debuff", "indicator", "ready", "timer", "warning", "range", "ss", "stack", "stackproc", "passive", "mark", "eyeglow", "dummy", "controller", "dialogue", "tether", "emote", "recall", "ally", "killed", "kill", "overlay", "execute", "max", "empowered", "buffed", "blank", "cooldown", "death", "return", "fail", "slow", "stun", "nightmarebot", "doombots", "cameraboundvfx", "recast", "expire", "dissipate", "old", "frenzy", "linger", "cloneswap", "nearest", "test"] { if t == w { return true } }
+    t.starts_with("child")
+}
+
+/// Placeholders the game steers or sounds with, which draw nothing worth seeing.
+fn Scene.is_dummy(s: Scene, h: u32) -> bool {
+    for e in s.effects { if e.hash == h { for w in ["dummy", "blank", "controller", "sfx", "sound", "invis", "empty"] { if e.lower.contains(w) { return true } } } }
+    false
+}
+fn Scene.read_casts(mut s: Scene) needs { Win } {
+    if s.casts_read { return }
+    s.casts_read = true
+    // Pieces another effect brings along by itself.
+    s.kids.clear()
+    for q in s.props.objs {
+        if q.cls != key("VfxSystemDefinitionData") { continue }
+        let d: [u8] = s.props.files[q.file.to_u64()]
+        for x in items(d, get(d, q.at, "complexEmitterDefinitionData")) {
+            let set = get_sub(d, sub(d, x), "childParticleSetDefinition")
+            if set == 0 { continue }
+            for y in items(d, get(d, set, "childrenIdentifiers")) { let k = sub(d, y); let h = hash32(d, get(d, k, "effectKey")); if h == 0 { h = hash32(d, get(d, k, "effect")) }; let to = s.keys.lookup(h) ?? h; if to != q.hash { s.kids.push(to) } }
+        }
+    }
+    let raw = s.fetch(path_hash("data/characters/${s.body}/${s.body}.bin")) catch { Bad { .. } => return }
+    let p = Props.new()
+    let _ = p.add(move raw)
+    let roots: Vec<(u32, i32)> = []
+    if p.first(key("CharacterRecord")) is .Some(o) {
+        let d: [u8] = p.files[o.file.to_u64()]
+        let i: i32 = 0
+        for x in items(d, get(d, o.at, "spells")) { roots.push((hash32(d, x), i)); i += 1 }
+    }
+    // An ability lists its spells; any that share the main one's name belong too.
+    let kin: Vec<(u32, i32)> = roots.clone()
+    let starts: Vec<(str, i32)> = []
+    for o in p.objs {
+        let d: [u8] = p.files[o.file.to_u64()]
+        if o.cls == key("AbilityObject") {
+            let root = hash32(d, get(d, o.at, "mRootSpell"))
+            for r in roots { if r.0 == root { for x in items(d, get(d, o.at, "mChildSpells")) { kin.push((hash32(d, x), r.1)) } } }
+        }
+        if o.cls == key("SpellObject") { for r in roots { if r.0 == o.hash { starts.push((std.text.ascii_lower_str(text(d, get(d, o.at, "mScriptName"))), r.1)) } } }
+    }
+    for o in p.objs {
+        if o.cls != key("SpellObject") { continue }
+        let d: [u8] = p.files[o.file.to_u64()]
+        let q = get_sub(d, o.at, "mSpell")
+        if q == 0 { continue }
+        let name = std.text.ascii_lower_str(text(d, get(d, o.at, "mScriptName")))
+        let slot: i32 = -1
+        if name.contains("critattack") { slot = 5 } else if name.contains("basicattack") { slot = 4 }
+        for r in kin { if r.0 == o.hash { slot = r.1 } }
+        if slot < 0 { for r in starts { if r.0.len() > 3 && name.starts_with(r.0) { slot = r.1 } } }
+        if slot < 0 { continue }
+        let spec = get_sub(d, q, "mMissileSpec")
+        let go = get_sub(d, spec, "movementComponent")
+        let delay = get_num(d, q, "spellCastTime", 0.0)
+        if delay < 0.03 { delay = get_num(d, q, "mCastTime", 0.0) }
+        if delay < 0.03 { delay = get_num(d, q, "castFrame", 7.5) / 30.0 }
+        let speed = get_num(d, go, "mSpeed", 0.0)
+        if speed <= 0.0 { speed = get_num(d, go, "mInitialSpeed", 0.0).max(get_num(d, go, "mMaxSpeed", 0.0) * 0.6) }
+        if speed <= 0.0 { speed = get_num(d, q, "missileSpeed", 0.0) }
+        let far = items(d, get(d, q, "castRange"))
+        s.casts.push(Cast {
+            name: move name, slot, missile: hash32(d, get(d, q, "mMissileEffectKey")), hit: hash32(d, get(d, q, "mHitEffectKey")), delay, speed
+            trip: get_num(d, go, "mTravelTime", 0.0), range: if far.len() > 0 { num(d, far[0], 0.0) } else { 0.0 }
+            rise: get_num(d, get_sub(d, spec, "heightSolver"), "mGravity", 0.0), bone: key(text(d, get(d, go, "mStartBoneName")))
+        })
+    }
+    s.casts.sort_by { a, b => a.name.len().cmp(b.name.len()) }
+}
+
+/// When most of an effect starts, and when its last piece is gone.
+fn Scene.span_of(s: Scene, h: u32) -> (f32, f32) {
+    let .Some(o) = s.props.find(h) else { return (0.0, 0.0) }
+    let d: [u8] = s.props.files[o.file.to_u64()]
+    let waits: Vec<f32> = []
+    let end: f32 = 0.0
+    for x in items(d, get(d, o.at, "complexEmitterDefinitionData")) {
+        let st = sub(d, x)
+        if st == 0 { continue }
+        let wait = get_num(d, st, "timeBeforeFirstEmission", 0.0)
+        let run = get(d, st, "lifetime")
+        let some = items(d, run)
+        let time = if some.len() > 0 { num(d, some[0], 0.0) } else { num(d, run, 0.0) }
+        let one = curve(d, st, "particleLifetime", splat(0.0)).at(0.0).x
+        waits.push(wait)
+        if one > 0.0 && one < 4.0 && time >= 0.0 { end = end.max(wait + time.min(2.0) + one) }
+    }
+    if waits.len() == 0 { return (0.0, 0.0) }
+    waits.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    // At least a quarter of the layers share the late start.
+    (waits[waits.len() * 3 / 4], end)
+}
+
+/// Decides what the current animation should launch, and when.
+fn Scene.stage(mut s: Scene) needs { Win } {
+    s.acts.clear()
+    s.tail = 0.0
+    if s.motion < 0 || s.clip.length <= 0.0 { return }
+    let n = s.motions[s.motion.to_u64()].lower.clone()
+    let slot = spell_slot(n)
+    if slot < 0 { return }
+    s.read_casts()
+    let turn = turn_of(n)
+    let vfx = key("VfxSystemDefinitionData")
+    let main: Option<Cast> = .None
+    let fly: Option<Cast> = .None
+    let (missile, hit): (u32, u32) = (0, 0)
+    for c in s.casts {
+        if c.slot != slot { continue }
+        if main is .None { main = .Some(c.clone()) }
+        let a = s.keys.lookup(c.missile) ?? 0
+        let b = s.keys.lookup(c.hit) ?? 0
+        if a != 0 && fly is .None && !c.name.contains("return") && !s.is_dummy(a) { if s.props.find(a) is .Some(o) { if o.cls == vfx { missile = a; fly = .Some(c.clone()) } } }
+        if b != 0 && hit == 0 { if s.props.find(b) is .Some(o) { if o.cls == vfx { hit = b } } }
+    }
+    // What the animation already starts by itself isn't launched twice.
+    let had: Vec<u32> = []
+    for c in s.motions[s.motion.to_u64()].cues { had.push(s.keys.lookup(c.effect) ?? c.effect) }
+    let best: Vec<(Role, u32, u64)> = []
+    if missile != 0 { best.push((.Fly, missile, 0)) }
+    if hit != 0 && hit != missile { best.push((.Hit, hit, 0)) }
+    let letter = ["q", "w", "e", "r", "ba", "ba"][slot.to_u64()]
+    for e in s.effects {
+        let words = std.text.ascii_lower_str(e.name).split("_")
+        let seen = false
+        let role: Option<Role> = .None
+        let cost: u64 = 1
+        let skip = false
+        for i in 0..words.len() {
+            let w = words[i]
+            if w.len() == 0 { continue }
+            if is_side(w) { skip = true; break }
+            if !seen {
+                if i == 0 { continue }
+                if w == letter { seen = true } else if w.len() == 2 && w.starts_with(letter) && slot < 4 && w.ends_with("$turn") { seen = true; if turn == 1 { cost += 1 } } else if slot >= 4 && w == "attack" { seen = true }
+                if seen && turn > 1 && w == letter { cost += 6 }
+                continue
+            }
+            if w == "crit" { if slot == 5 { continue }; skip = true; break }
+            // A later word can be the telling one: "aoe_gather" builds up, "aoe_explode" goes off.
+            if role is .Some(.Area) { if w == "gather" || w == "windup" { role = .Some(.Tell); continue }; if w.starts_with("explo") || w == "impact" || w == "detonate" { role = .Some(.Blast); continue }; if w == "idle" || w == "loop" { role = .Some(.Left); continue } }
+            // "mis_beam" is a beam that the game happens to launch as a missile.
+            if w == "beam" && role is .Some(_) { role = .Some(.Beam); continue }
+            if role is .None { role = role_of(w); if role is .Some(_) { continue } }
+            // Years and numbers tell versions apart, not spells; levels and upgrades are later stages.
+            if all_digits(w) { cost += 1; continue }
+            cost += if w.starts_with("lv") || w.contains("upgrad") { 14 } else { 10 }
+        }
+        if skip || !seen { continue }
+        // Without a telling word it is the spell's own body: "W_2", "E_Cone", "R_Storm".
+        let r = role ?? .Main
+        if s.kids.contains(e.hash) { continue }
+        // A name with much more to say is a special case, not the spell itself.
+        if cost > 26 { continue }
+        cost = cost * 40 + e.name.len()
+        let found = false
+        for b in mut best { if b.0 == r { found = true; if cost < b.2 { b.1 = e.hash; b.2 = cost } } }
+        if !found { best.push((r, e.hash, cost)) }
+    }
+    if best.len() == 0 { return }
+    let len = s.clip.length
+    let delay: f32 = 0.25
+    let reach: f32 = 550.0
+    if main is .Some(c) { delay = c.delay; if c.range > 0.0 { reach = std.f32.clamp(c.range, 150.0, 550.0) } }
+    delay = std.f32.clamp(delay, 0.05, (len * 0.7).max(0.06))
+    let bone: u32 = 0
+    let trip: f32 = 0.0
+    let rise: f32 = 0.0
+    if fly is .Some(c) {
+        bone = c.bone
+        rise = c.rise
+        trip = if c.trip > 0.05 { c.trip } else if c.speed > 0.0 { reach / c.speed } else { 0.4 }
+    }
+    let flies = false
+    let tell = false
+    for b in best { if b.0 == .Tell { tell = true } }
+    // Announced on the ground, thrown by nobody's hand and timed: it drops from the sky.
+    let falls = false
+    if fly is .Some(c) { falls = tell && c.trip > 0.05 && c.bone == key("") }
+    for b in best { if b.0 == .Fly { flies = true } }
+    if flies { trip = std.f32.clamp(if trip > 0.0 { trip } else { 0.45 }, 0.12, 1.6) } else { trip = 0.0 }
+    let land = delay + trip
+    let end: f32 = 0.0
+    for b in best {
+        let twice = had.contains(b.1)
+        for a in s.acts { if a.effect == b.1 { twice = true } }
+        if twice { continue }
+        let (at, life): (f32, f32) = match b.0 {
+            .Cast => (0.0, delay + 0.8)
+            .Tell => (delay, trip.max(1.0))
+            .Fly => (delay, trip)
+            .Beam => (delay, (len - delay).max(0.6))
+            .Hit => (land, 0.8)
+            .Blast => (land, 1.2)
+            .Area => (land, 2.5)
+            .Worn => (delay, (len - delay).max(2.5))
+            .Main => (delay, (len - delay).max(2.5))
+            .Left => (land, 3.0)
+        }
+        let own = s.span_of(b.1)
+        // Some build up by themselves: those start with the cast, so that they go off when it ends.
+        if own.0 > 0.3 && b.0 != .Fly { at = (at - own.0).max(0.0) }
+        life = life.max(own.1.min(3.5))
+        s.acts.push(Launch { effect: b.1, role: b.0, at, until: at + life, bone, trip, reach: if b.0 == .Beam { reach.max(900.0) } else { reach }, rise, falls })
+        end = end.max(at + life)
+    }
+    s.tail = (end + 0.3 - len).max(0.0)
+}
+
+/// How long the timeline runs: the animation, and whatever its spell still has in the air.
+pub fn Scene.length(s: Scene) -> f32 { s.clip.length + s.tail }
+
+/// How far ahead the current spell reaches, for the camera.
+pub fn Scene.reach(s: Scene) -> f32 {
+    let far: f32 = 0.0
+    if s.show_fx && s.solo < 0 { for a in s.acts { if a.role != .Cast && a.role != .Worn && a.role != .Main { far = far.max(a.reach.min(550.0)) } } }
+    far
+}
+
+fn Scene.act(mut s: Scene, a: Launch) needs { Win } {
+    let at: i32 = -1
+    if s.model is .Some(m) { if m.joint(a.bone) is .Some(i) { at = i.to_i32() } }
+    let hand = if at >= 0 && at.to_u64() < s.world.len() { s.world[at.to_u64()].origin() } else { v3(0.0, 100.0, 0.0) }
+    let spot = v3(0.0, 0.0, a.reach)
+    let chest = v3(0.0, 100.0, a.reach)
+    let from = match a.role { .Fly | .Beam => hand, .Cast | .Worn | .Main => ZERO, .Hit => chest, _ => spot }
+    let n = s.systems.len()
+    s.launch(a.effect, IDENTITY.rigid(from), -1, 1, a.until, 0, 0, 0)
+    if s.systems.len() <= n { return }
+    s.systems[n].aim = -2
+    // Layers that coat a body belong to whoever is hit, not to the one casting.
+    if a.role != .Cast && a.role != .Worn && a.role != .Main { s.systems[n].emitters.retain { e => e.shape != .Body } }
+    s.systems[n].target = IDENTITY.rigid(chest)
+    if a.role != .Fly { return }
+    s.systems[n].trip = a.trip
+    s.systems[n].start = if a.falls { spot.add(v3(0.0, 1100.0, -450.0)) } else { from }
+    s.systems[n].goal = if a.falls { spot } else { chest }
+    s.systems[n].rise = if a.falls { 0.0 } else { a.rise }
+    s.systems[n].root = flown(s.systems[n]).then_local(s.systems[n].local)
+    s.systems[n].last = s.systems[n].root.origin()
+}
+/// Where a missile is on its way.
+fn flown(q: System) -> M34 {
+    let u = (q.age / q.trip).min(1.0)
+    let p = q.start.add(q.goal.minus(q.start).scale(u))
+    let arc = q.rise * q.trip * q.trip * 0.5
+    p.y += arc * u * (1.0 - u)
+    let z = q.goal.minus(q.start).add(v3(0.0, arc * (1.0 - 2.0 * u), 0.0)).unit()
+    let x = v3(0.0, 1.0, 0.0).cross(z).unit()
+    // Missile effects are built flying along +Y with +Z up: tail meshes reach toward -Y, ground glows sit at -Z.
+    from_axes(x.scale(-1.0), z, z.cross(x), p)
+}

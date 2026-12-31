@@ -20,7 +20,7 @@ i5-9600K, RTX 4060, 2560x1440 at 240 Hz, patch 16.24, 31 December 2026:
 
 | | |
 |---|---|
-| Exe | one file, about 0.94 MB, no runtime to install |
+| Exe | one file, about 0.95 MB, no runtime to install |
 | Process start to first frame | 0.24 to 0.38 s |
 | Idle, paused or minimised | 0.00% CPU, nothing is drawn |
 | Playing | 2% to 6% of one core |

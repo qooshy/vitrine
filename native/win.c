@@ -7,6 +7,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <stdio.h>
 #include <stdint.h>
 #include "shaders.inc"
@@ -182,11 +183,53 @@ int64_t vt_read(uint64_t at, uint8_t *b, size_t n) { OVERLAPPED o = { 0 }; o.Off
 // ---- a LeagueSkins collection on this PC: skins\<champion>\<skin>\<skin>.fantome, chromas one folder deeper ----
 static wchar_t packs[MAX_PATH];
 static int is_there(const wchar_t *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
-// Uses the folder given, or looks where a download usually lands.
+// Accepts the collection's own folder or the `skins` folder in it; it must hold folders named by number.
+static int use_packs(const wchar_t *p) {
+  wchar_t q[MAX_PATH], all[MAX_PATH]; size_t n = wcslen(p); if (!n || n > MAX_PATH - 16) return 0; wcscpy_s(q, MAX_PATH, p);
+  for (wchar_t *c = q; *c; c++) if (*c == '/') *c = '\\';
+  while (n > 3 && q[n - 1] == '\\') q[--n] = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    _snwprintf_s(all, MAX_PATH, _TRUNCATE, pass ? L"%s\\*" : L"%s\\skins\\*", q); WIN32_FIND_DATAW f; HANDLE h = FindFirstFileW(all, &f); int ok = 0; if (h == INVALID_HANDLE_VALUE) continue;
+    do { const wchar_t *c = f.cFileName; if (!(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue; while (*c >= '0' && *c <= '9') c++; ok = !*c; } while (!ok && FindNextFileW(h, &f));
+    FindClose(h); if (ok) { _snwprintf_s(packs, MAX_PATH, _TRUNCATE, pass ? L"%s" : L"%s\\skins", q); return 1; }
+  }
+  return 0;
+}
+// The one setting Vitrine keeps: a text file with that folder's path.
+static int note_path(wchar_t *q, int make) {
+  wchar_t d[MAX_PATH]; if (SHGetFolderPathW(0, CSIDL_LOCAL_APPDATA, 0, 0, d) != S_OK || _snwprintf_s(q, MAX_PATH, _TRUNCATE, L"%s\\Vitrine", d) < 0) return 0;
+  if (make) CreateDirectoryW(q, 0); return wcscat_s(q, MAX_PATH, L"\\leagueskins.txt") == 0;
+}
+// Uses the folder given, else the one chosen before, else looks where a download usually lands.
 void vt_packs(const uint8_t *p, size_t n) {
-  packs[0] = 0; if (n) { int k = MultiByteToWideChar(CP_UTF8, 0, (const char*)p, (int)n, packs, MAX_PATH - 1); packs[k] = 0; for (wchar_t *c = packs; *c; c++) if (*c == '/') *c = '\\'; return; }
+  wchar_t w[MAX_PATH], q[MAX_PATH]; packs[0] = 0; if (n) { int k = MultiByteToWideChar(CP_UTF8, 0, (const char*)p, (int)n, w, MAX_PATH - 1); w[k] = 0; use_packs(w); return; }
+  if (note_path(q, 0)) { HANDLE f = CreateFileW(q, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0); if (f != INVALID_HANDLE_VALUE) { char b[MAX_PATH * 3]; DWORD g = 0; ReadFile(f, b, sizeof b, &g, 0); CloseHandle(f); int k = MultiByteToWideChar(CP_UTF8, 0, b, (int)g, w, MAX_PATH - 1); w[k] = 0; if (use_packs(w)) return; } }
   static const int at[] = { CSIDL_PERSONAL, CSIDL_PROFILE, CSIDL_DESKTOPDIRECTORY }; static const wchar_t *sub[] = { L"", L"\\Downloads", L"" }, *name[] = { L"LeagueSkins-main", L"LeagueSkins", L"LeagueSkins-main\\LeagueSkins-main" };
-  for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { wchar_t d[MAX_PATH], q[MAX_PATH]; if (SHGetFolderPathW(0, at[i], 0, 0, d) == S_OK && _snwprintf_s(q, MAX_PATH, _TRUNCATE, L"%s%s\\%s\\skins", d, sub[i], name[j]) > 0 && is_there(q)) { wcscpy_s(packs, MAX_PATH, q); return; } }
+  for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { wchar_t d[MAX_PATH]; if (SHGetFolderPathW(0, at[i], 0, 0, d) == S_OK && _snwprintf_s(q, MAX_PATH, _TRUNCATE, L"%s%s\\%s", d, sub[i], name[j]) > 0 && use_packs(q)) return; }
+}
+// The end of the folder's path, enough to recognise it.
+size_t vt_packs_name(uint8_t *b, size_t n) {
+  if (!packs[0]) return 0; const wchar_t *c = packs + wcslen(packs); int cuts = 0; while (c > packs && !(c[-1] == '\\' && ++cuts == 3)) c--;
+  int k = WideCharToMultiByte(CP_UTF8, 0, c, -1, (char*)b, (int)n, 0, 0); return k > 0 ? k - 1 : 0;
+}
+// Asks for the folder with Windows' own picker and remembers it. 1 chosen, 0 cancelled, -1 no numbered folders in it.
+int32_t vt_packs_ask(uint32_t english) {
+  HRESULT co = CoInitializeEx(0, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); IFileOpenDialog *d = 0; int32_t r = 0;
+  if (SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, 0, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void**)&d))) {
+    DWORD o = 0; IFileOpenDialog_GetOptions(d, &o); IFileOpenDialog_SetOptions(d, o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    IFileOpenDialog_SetTitle(d, english ? L"Choose your LeagueSkins folder" : L"Choisissez votre dossier LeagueSkins");
+    IShellItem *at = 0; if (packs[0] && SUCCEEDED(SHCreateItemFromParsingName(packs, 0, &IID_IShellItem, (void**)&at))) { IFileOpenDialog_SetFolder(d, at); IShellItem_Release(at); }
+    IShellItem *it = 0; wchar_t *w = 0;
+    if (SUCCEEDED(IFileOpenDialog_Show(d, hwnd)) && SUCCEEDED(IFileOpenDialog_GetResult(d, &it))) {
+      if (SUCCEEDED(IShellItem_GetDisplayName(it, SIGDN_FILESYSPATH, &w))) { r = use_packs(w) ? 1 : -1; CoTaskMemFree(w); } IShellItem_Release(it);
+    }
+    IFileOpenDialog_Release(d);
+  }
+  if (SUCCEEDED(co)) CoUninitialize();
+  wchar_t q[MAX_PATH]; char b[MAX_PATH * 3]; int k = r == 1 ? WideCharToMultiByte(CP_UTF8, 0, packs, -1, b, sizeof b, 0, 0) : 0;
+  if (k > 1 && note_path(q, 1)) { HANDLE f = CreateFileW(q, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0); if (f != INVALID_HANDLE_VALUE) { DWORD g; WriteFile(f, b, k - 1, &g, 0); CloseHandle(f); } }
+  if (r < 0) MessageBoxW(hwnd, english ? L"That folder has no skins in it. Choose the LeagueSkins folder, or the \"skins\" folder inside it." : L"Ce dossier ne contient pas de skins. Choisissez le dossier LeagueSkins, ou le dossier \u00ab skins \u00bb qu'il contient.", L"Vitrine", MB_OK | MB_ICONINFORMATION);
+  return r;
 }
 // Finds a skin there: 0 nothing, 1 its file, 2 only the champion's folder. With `open`, File Explorer shows it; nothing is run or changed.
 int32_t vt_pack(uint32_t id, int32_t open) {

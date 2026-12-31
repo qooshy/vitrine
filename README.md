@@ -12,7 +12,7 @@ The exe isn't code-signed, so Windows may warn about it. [SECURITY.md](SECURITY.
 
 - **Left:** champions and skins. Type a name or an id to search.
 - **Right:** animations, effects, parts, forms (ults, buffs, upgrades) and extra models.
-- **Skin number:** if you have a copy of [LeagueSkins](https://github.com/Alban1911/LeagueSkins), click the number next to the name to show that skin's file in File Explorer. Vitrine looks for the folder in Documents, Downloads and on the desktop; for another place use `--skins "D:\LeagueSkins\skins"`.
+- **Skin number:** if you have a copy of [LeagueSkins](https://github.com/Alban1911/LeagueSkins), click the number next to the name to show that skin's file in File Explorer. Vitrine looks for the folder in Documents, Downloads and on the desktop. To choose another one, click the "LeagueSkins" line under the name; it remembers your choice.
 - **Mouse:** drag to turn, right-drag to move, wheel to zoom. Space plays or pauses.
 
 It doesn't match the game exactly. What is estimated or missing is listed in [docs/DETAILS.md](docs/DETAILS.md#doesnt-match-the-game).

@@ -88,7 +88,7 @@ fn Paint.glyph_at(mut p: Paint, g: u64, x: f32, y: f32, c: u32) {
 
 /// What a click on a spot does.
 @derive(Copy, Eq)
-pub enum Act { Nothing, Champ { i: u32 }, Skin { id: u32 }, Tab { i: u32 }, Item { i: u32 }, Play, Scrub, Speed, Repeat, Effects, Backdrop, Language, Reset, Clear, Pack }
+pub enum Act { Nothing, Champ { i: u32 }, Skin { id: u32 }, Tab { i: u32 }, Item { i: u32 }, Play, Scrub, Speed, Repeat, Effects, Backdrop, Language, Reset, Clear, Pack, Where }
 @derive(Copy)
 pub struct Spot { area: Box4, act: Act }
 
@@ -125,6 +125,8 @@ pub struct Ui {
     note: str
     /// Whether a LeagueSkins folder on this PC has this skin, so that its number is a link.
     pack: bool
+    /// The end of that folder's path, empty when there is none.
+    packs: str
     /// Which of BACKDROPS is behind the skin.
     backdrop: u64
 }
@@ -132,7 +134,7 @@ pub struct Ui {
 pub const BACKDROPS: [u32; 5] = [0xff18_1213, 0xff00_ff00, 0xffff_0000, 0xffff_ffff, 0xff80_8080]
 
 pub fn Ui.new() -> Ui {
-    Ui { champs: [], english: true, query: "", rows: [], open: -1, skin: 0, body: "", bodies: [], tab: 0, left: 0.0, right: 0.0, mx: -1.0, my: -1.0, grab: .None, spots: [], yaw: 0.35, pitch: 0.16, dist: 500.0, lean: 0.0, look: ZERO, fit: ZERO, fit_dist: 500.0, note: "", pack: false, backdrop: 0 }
+    Ui { champs: [], english: true, query: "", rows: [], open: -1, skin: 0, body: "", bodies: [], tab: 0, left: 0.0, right: 0.0, mx: -1.0, my: -1.0, grab: .None, spots: [], yaw: 0.35, pitch: 0.16, dist: 500.0, lean: 0.0, look: ZERO, fit: ZERO, fit_dist: 500.0, note: "", pack: false, packs: "", backdrop: 0 }
 }
 
 fn all_digits(s: str) -> bool {
@@ -347,7 +349,7 @@ fn Ui.draw_bar(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
     let title = ""
     for c in u.champs { if c.id != u.skin / 1000 { continue }; for q in c.skins { if q.id == u.skin { title = q.name.clone() } } }
     // Light text is lost on bright backgrounds, so the title gets a strip there.
-    if u.backdrop != 0 { p.fill(Box4 { x: left + 8.0 * k, y: 8.0 * k, w: p.measure(2, title) + p.measure(1, "${u.skin}") + 40.0 * k, h: 54.0 * k }, 14.0 * k, if u.backdrop == 0 { 0xb018_1214 } else { 0xf018_1214 }) }
+    if u.backdrop != 0 { p.fill(Box4 { x: left + 8.0 * k, y: 8.0 * k, w: (p.measure(2, title) + p.measure(1, "${u.skin}") + 40.0 * k).max(330.0 * k), h: 76.0 * k }, 14.0 * k, if u.backdrop == 0 { 0xb018_1214 } else { 0xf018_1214 }) }
     let tw = p.text(2, left + 20.0 * k, 34.0 * k, w - (LEFT_W + RIGHT_W + 200.0) * k, title, INK)
     let nw = p.measure(1, "${u.skin}")
     let nx = left + 32.0 * k + tw
@@ -358,6 +360,13 @@ fn Ui.draw_bar(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
         let info = "${m.tris} triangles \u{b7} ${m.joints.len()} ${if u.english { "bones" } else { "os" }}${if s.missing > 0 { " \u{b7} ${s.missing} ${if u.english { "missing files" } else { "fichiers manquants" }}" } else { "" }}"
         let _ = p.text(0, left + 20.0 * k, 54.0 * k, 400.0 * k, info, FAINT)
     }
+    // Where the number leads; click to choose another place.
+    let place = if u.packs.len() > 0 { "LeagueSkins: ${u.packs}" } else if u.english { "Choose your LeagueSkins folder" } else { "Choisir le dossier LeagueSkins" }
+    let room = (w - (LEFT_W + RIGHT_W + 40.0) * k).max(80.0 * k)
+    let pw = p.measure(0, place).min(room)
+    let near = u.spot(Box4 { x: left + 16.0 * k, y: 60.0 * k, w: pw + 8.0 * k, h: 20.0 * k }, .Where)
+    let _ = p.text(0, left + 20.0 * k, 74.0 * k, room, place, if near { INK } else { FAINT })
+    if near { p.fill(Box4 { x: left + 20.0 * k, y: 77.0 * k, w: pw, h: k.max(1.0) }, 0.0, INK) }
     // Bright effects would drown the controls without a strip behind them.
     p.fill(Box4 { x: left + 8.0 * k, y: h - 60.0 * k, w: w - (LEFT_W + RIGHT_W + 16.0) * k, h: 54.0 * k }, 14.0 * k, if u.backdrop == 0 { 0xb018_1214 } else { 0xf018_1214 })
     let play = Box4 { x: left + 18.0 * k, y: h - 50.0 * k, w: 36.0 * k, h: 36.0 * k }

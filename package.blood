@@ -9,7 +9,7 @@ Package {
             c_sources: ["native/win.c"]
             include_dirs: ["native"]
             c_flags: ["-std=c23", "-O2", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-DCOBJMACROS"]
-            libs: ["d3d11", "dxgi", "dxguid", "dwmapi", "user32", "gdi32", "ole32", "shell32"]
+            libs: ["d3d11", "dxgi", "dxguid", "dwmapi", "user32", "gdi32", "ole32", "shell32", "uuid"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }

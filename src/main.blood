@@ -30,6 +30,12 @@ fn select(mut u: Ui, mut s: Scene, id: u32, body: str) needs { Win } {
     let _ = std.mem.trim_heap()
 }
 
+fn Ui.read_packs(mut u: Ui) needs { Win } {
+    let b = Vec.zeroed_u8(800)
+    let n = Win.packs_name(mut b).to_u64()
+    u.packs = std.text.from_utf8_lossy(b[0..n])
+    u.pack = u.skin != 0 && Win.pack(u.skin, 0) != 0
+}
 fn act(mut u: Ui, mut s: Scene, a: Act) needs { Win } {
     match a {
         .Champ(i) => { u.open = if u.open == i.to_i32() { -1 } else { i.to_i32() }; u.filter() }
@@ -43,6 +49,7 @@ fn act(mut u: Ui, mut s: Scene, a: Act) needs { Win } {
         .Backdrop => set_backdrop(mut u, mut s, (u.backdrop + 1) % BACKDROPS.len())
         .Language => { u.english = !u.english; let root = s.root.clone(); u.champs = load_catalog(root, if u.english { "default" } else { "fr_fr" }) catch { Bad { why } => { u.note = why; [] } }; u.open = -1; for i in 0..u.champs.len() { if u.champs[i].id == u.skin / 1000 { u.open = i.to_i32() } }; u.filter() }
         .Reset => { u.look = u.fit; u.dist = u.fit_dist; u.yaw = 0.35; u.pitch = 0.16 }
+        .Where => { if Win.packs_ask(if u.english { 1 } else { 0 }) == 1 { u.read_packs() }; u.mx = -1.0; u.my = -1.0; u.grab = .None }
         .Pack => { let _ = Win.pack(u.skin, 1) }
         .Clear => { u.query = ""; u.left = 0.0; u.filter() }
         _ => ()
@@ -280,6 +287,7 @@ fn run() -> u8 needs { Win, std.sys.Env, std.sys.Fs } {
         return 0
     }
     Win.packs(arg("--skins"))
+    u.read_packs()
     let want = std.num.parse_u64(arg("--skin")) ?? 0
     if want > 0 { select(mut u, mut s, want.to_u32(), arg("--body")) }
     let clip = std.text.ascii_lower_str(arg("--anim"))

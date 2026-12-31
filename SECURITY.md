@@ -5,7 +5,8 @@
 - Opens League of Legends files for reading only. It never writes to the game folder.
 - Doesn't open, read or change the game's process, and doesn't touch Riot Vanguard.
 - Makes no network connections. The exe does list `WS2_32.dll`, because Blood's standard library links it, but Vitrine's code never uses it.
-- Writes a file only when you ask on the command line, with `--shot`, `--check`, `--bench`, `--list` or `--startup`.
+- Keeps one setting, the LeagueSkins folder you choose, in `%LOCALAPPDATA%\Vitrine\leagueskins.txt`. Delete that file to forget it.
+- Writes other files only when you ask on the command line, with `--shot`, `--check`, `--bench`, `--list` or `--startup`.
 - Starts one other program, File Explorer, and only when you click a skin's number. It shows the file in your own LeagueSkins folder and never opens or changes it.
 - Doesn't need administrator rights.
 

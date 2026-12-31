@@ -1,0 +1,422 @@
+namespace vitrine
+
+// Animations are a tree: a spell is often a sequence (windup, loop, winddown), layers for
+// parts of the body, a pick of variants, or a choice by state. This plays such a tree as one
+// timeline, says which ability each animation belongs to, and makes the Q W E R buttons.
+
+/// How a clip is made of others.
+pub const ONE_CLIP: u8 = 0
+const IN_ORDER: u8 = 1
+const LAYERED: u8 = 2
+const ONE_OF: u8 = 3
+const BY_STATE: u8 = 4
+const BY_VALUE: u8 = 5
+
+/// A stretch of the timeline: one clip, with others laid over parts of the body.
+pub struct Leg { clip: u64, over: Vec<(u64, u32)>, from: f32, length: f32, held: bool }
+/// An effect the animation itself starts, in seconds.
+@derive(Copy)
+pub struct Burst { effect: u32, bone: u32, aim: u32, at: f32, until: f32 }
+/// One way to play an ability: animations in order, with what each is: 0 the move, 1 before a hold, 2 the hold, 3 after it.
+pub struct Way { name: str, parts: Vec<(u64, u8)> }
+pub struct Skill { slot: i32, ways: Vec<Way> }
+struct Named { name: str, at: u64, role: u8 }
+struct Step { clip: u64, over: Vec<u64>, role: u8 }
+/// A combined clip and the steps it covers, for the effects hung on the whole.
+struct Span { motion: u64, first: u64, last: u64 }
+
+fn kind_of(cls: u32) -> u8 {
+    if cls == key("SequencerClipData") { IN_ORDER } else if cls == key("ParallelClipData") { LAYERED } else if cls == key("SelectorClipData") { ONE_OF } else if cls == key("ConditionBoolClipData") { BY_STATE } else if cls == key("ConditionFloatClipData") || cls == key("ParametricClipData") { BY_VALUE } else { ONE_CLIP }
+}
+/// Fills in what a combined clip is made of.
+fn read_kids(d: [u8], st: u64, file: u64, mut m: Motion) {
+    match m.how {
+        1 | 2 => for x in items(d, get(d, st, "mClipNameList")) { m.kids.push(hash32(d, x)); m.vals.push(0.0) }
+        3 => for x in items(d, get(d, st, "mSelectorPairDataList")) { let q = sub(d, x); m.kids.push(hash32(d, get(d, q, "mClipName"))); m.vals.push(get_num(d, q, "mProbability", 1.0)) }
+        4 => {
+            m.kids.push(hash32(d, get(d, st, "mFalseConditionClipName")))
+            m.kids.push(hash32(d, get(d, st, "mTrueConditionClipName")))
+            m.vals = [0.0, 1.0]
+            m.state = (file, get(d, get_sub(d, st, "Updater"), "driver"))
+        }
+        5 => {
+            // Speeds are those of a champion walking about; angles and distances are straight ahead.
+            let c = sub_class(d, get(d, st, "Updater"))
+            m.want = if c == key("MoveSpeedParametricUpdater") { 345.0 } else { 0.0 }
+            for x in items(d, get(d, st, "mConditionFloatPairDataList")) { let q = sub(d, x); m.kids.push(hash32(d, get(d, q, "mClipName"))); m.vals.push(get_num(d, q, "mValue", 0.0)) }
+            m.nearest = m.kids.len() == 0
+            for x in items(d, get(d, st, "mParametricPairDataList")) { let q = sub(d, x); m.kids.push(hash32(d, get(d, q, "mClipName"))); m.vals.push(get_num(d, q, "mValue", 0.0)) }
+        }
+        _ => ()
+    }
+}
+fn Scene.find_motion(s: Scene, h: u32) -> i32 { if s.motion_at.lookup(h) is .Some(i) { i.to_i32() } else { -1 } }
+
+/// Which of its clips a combined one plays now.
+fn Scene.choice(s: Scene, i: u64) -> i32 {
+    let m = s.motions[i]
+    if m.kids.len() == 0 { return -1 }
+    let best: u64 = 0
+    if m.how == ONE_OF { for k in 0..m.kids.len() { if m.vals[k] > m.vals[best] { best = k } } }
+    if m.how == BY_STATE && m.state.1.ty != 255 { if holds(s.props.files[m.state.0], m.state.1, s.mood) { best = 1 } }
+    if m.how == BY_VALUE {
+        for k in 0..m.kids.len() {
+            if m.nearest { if (m.vals[k] - m.want).abs() < (m.vals[best] - m.want).abs() { best = k } } else if m.vals[k] <= m.want && m.vals[k] >= m.vals[best] { best = k }
+        }
+    }
+    s.find_motion(m.kids[best])
+}
+/// Takes a clip apart into single ones.
+fn Scene.unroll(s: Scene, i: u64, role: u8, mut steps: Vec<Step>, mut spans: Vec<Span>, depth: u32) {
+    if depth > 6 || steps.len() > 24 { return }
+    let how = s.motions[i].how
+    if how == ONE_CLIP { steps.push(Step { clip: i, over: [], role: if role != 0 { role } else { held_word(s.motions[i].lower) } }); return }
+    let first = steps.len()
+    if how == IN_ORDER {
+        for k in s.motions[i].kids { let n = s.find_motion(k); if n >= 0 { s.unroll(n.to_u64(), role, mut steps, mut spans, depth + 1) } }
+    } else if how == LAYERED {
+        // The layer without a mask carries the whole body; the others go over it.
+        let base: i32 = -1
+        let more: Vec<u64> = []
+        for k in s.motions[i].kids {
+            let n = s.find_motion(k)
+            if n < 0 { continue }
+            let one = s.leaf(n.to_u64())
+            if one < 0 { continue }
+            if base < 0 && s.motions[one.to_u64()].mask == 0 { base = n } else { more.push(one.to_u64()) }
+        }
+        if base < 0 && more.len() > 0 { base = (more.remove(0) ?? 0).to_i32() }
+        if base >= 0 { s.unroll(base.to_u64(), role, mut steps, mut spans, depth + 1) }
+        for k in first..steps.len() { for x in more { if s.motions[x].mask != 0 { steps[k].over.push(x) } } }
+    } else { let n = s.choice(i); if n >= 0 { s.unroll(n.to_u64(), role, mut steps, mut spans, depth + 1) } }
+    if steps.len() > first { spans.push(Span { motion: i, first, last: steps.len() - 1 }) }
+}
+/// The first single clip in a combined one.
+fn Scene.leaf(s: Scene, i: u64) -> i32 {
+    let at = i
+    for _n in 0..6u64 {
+        if s.motions[at].how == ONE_CLIP { return at.to_i32() }
+        let n = if s.motions[at].how == IN_ORDER || s.motions[at].how == LAYERED { if s.motions[at].kids.len() == 0 { -1 } else { s.find_motion(s.motions[at].kids[0]) } } else { s.choice(at) }
+        if n < 0 { return -1 }
+        at = n.to_u64()
+    }
+    -1
+}
+fn held_word(n: str) -> u8 { if n.contains("loop") || n.ends_with("_hold") || n.ends_with("_channel") { 2 } else { 0 } }
+
+fn Scene.load_clip(mut s: Scene, i: u64) -> Clip needs { Win } {
+    let d = s.fetch(s.motions[i].file) catch { Bad { .. } => [] }
+    let c = load_anm(d) catch { Bad { .. } => Clip.empty() }
+    if s.model is .Some(m) { c.bind(m) }
+    c
+}
+/// Lays the steps out in time and gathers the effects, part changes and joint changes on the way.
+fn Scene.line_up(mut s: Scene, parts: Vec<(u64, u8)>) needs { Win } {
+    s.legs.clear()
+    s.reel.clear()
+    s.line.clear()
+    s.sights.clear()
+    s.snaps.clear()
+    s.release = 0.0
+    s.held = 0.0
+    let steps: Vec<Step> = []
+    let spans: Vec<Span> = []
+    for p in parts { s.unroll(p.0, p.1, mut steps, mut spans, 0) }
+    let whole = steps.len() > 1 || spans.len() > 0
+    let at: f32 = 0.0
+    let known: Map<u64, u64> = Map.new()
+    let starts: Vec<f32> = []
+    let holding = false
+    // Let go by a shot: the spell was being charged, whatever its first step is called.
+    let shot = false
+    for q in steps { if q.role == 3 { let n = s.motions[q.clip].lower; for w in ["fire", "release", "shoot", "throw"] { if n.contains(w) { shot = true } } } }
+    for n in 0..steps.len() {
+        starts.push(at)
+        // A windup or the hold itself first means the spell is charged and goes off at the end.
+        if n == 0 { s.charged = shot || steps[0].role == 1 || steps[0].role == 2 || part_word(last_word(s.motions[steps[0].clip].lower)) == 1 }
+        let i = steps[n].clip
+        let c: u64 = 0
+        if known.lookup(i) is .Some(x) { c = x } else { c = s.reel.len(); let one = s.load_clip(i); s.reel.push(move one); known.insert(i, c) }
+        let len = s.reel[c].length
+        if len <= 0.0 { continue }
+        // Long loops are cut short, and so is standing through a spell without a move.
+        if (steps[n].role == 2 && steps.len() > 1) || steps[n].role == 4 { len = len.min(2.6) }
+        if n + 1 < steps.len() && steps[n + 1].role == 2 && shot { len = len.min(3.0) }
+        let over: Vec<(u64, u32)> = []
+        for x in steps[n].over { let k: u64 = 0; if known.lookup(x) is .Some(y) { k = y } else { k = s.reel.len(); let one = s.load_clip(x); s.reel.push(move one); known.insert(x, k) }; over.push((k, s.motions[x].mask)) }
+        // A hold goes round until it has lasted a while; the last step of all may run on by itself.
+        let hold = steps[n].role == 2 && steps.len() > 1
+        if hold { holding = true } else if (holding || (shot && steps[n].role == 3)) && s.release == 0.0 { s.release = at }
+        // Some sequences list the same loop a dozen times over.
+        let again = hold && n > 0 && steps[n - 1].clip == i
+        if again || (hold && at > 2.4) { continue }
+        let rounds: u64 = if hold { std.f32.clamp((2.2 / len).ceil(), 1.0, 12.0).to_u64() } else { 1 }
+        let fps = s.reel[c].fps
+        for _r in 0..rounds {
+            for q in s.motions[i].cues {
+                if q.kill || (q.lent && whole) { continue }
+                s.line.push(Burst { effect: q.effect, bone: q.bone, aim: q.aim, at: at + (q.from / fps).min((len - 0.001).max(0.0)), until: at + (q.until / fps).min(len) })
+            }
+            for q in s.motions[i].peeks { s.sights.push(Peek { from: at + q.from / fps, until: at + (q.until / fps).min(len), ..q.clone() }) }
+            for q in s.motions[i].snaps { s.snaps.push(Snap { from: at + q.from / fps, until: at + (q.until / fps).min(len), ..q }) }
+            s.legs.push(Leg { clip: c, over: over.clone(), from: at, length: len, held: hold })
+            at += len
+        }
+        if hold { s.held = at }
+    }
+    starts.push(at)
+    for p in spans {
+        let (from, to) = (starts[p.first], starts[p.last + 1])
+        let m = p.motion
+        for q in s.motions[m].cues { if q.kill || q.lent { continue }; s.line.push(Burst { effect: q.effect, bone: q.bone, aim: q.aim, at: (from + q.from / 30.0).min((to - 0.001).max(0.0)), until: (from + q.until / 30.0).min(to) }) }
+        for q in s.motions[m].peeks { s.sights.push(Peek { from: from + q.from / 30.0, until: (from + q.until / 30.0).min(to), ..q.clone() }) }
+        for q in s.motions[m].snaps { s.snaps.push(Snap { from: from + q.from / 30.0, until: (from + q.until / 30.0).min(to), ..q }) }
+    }
+    // One effect hung on the same bone by a clip and by the sequence around it is one effect.
+    let kept: Vec<Burst> = []
+    for e in s.line { let twin = false; for k in kept { if k.effect == e.effect && k.bone == e.bone && (k.at - e.at).abs() < 0.05 { twin = true } }; if !twin { kept.push(e) } }
+    s.line = move kept
+    s.clip = Clip.empty()
+    s.clip.length = at
+    s.clip.fps = if s.reel.len() > 0 { s.reel[0].fps } else { 30.0 }
+}
+
+fn Scene.leg_stance(s: Scene, m: Model, n: u64, t: f32) -> Stance {
+    let l = s.legs[n]
+    let st = stance(m, s.reel[l.clip], std.f32.clamp(t - l.from, 0.0, l.length))
+    for o in l.over {
+        let c = s.reel[o.0]
+        if c.length <= 0.0 { continue }
+        let up = stance(m, c, std.f32.rem_euclid(t - l.from, c.length))
+        for k in s.masks { if k.0 == o.1 { st.toward(up, 1.0, k.1) } }
+    }
+    st
+}
+/// Seconds over which one step passes into the next.
+const EASE: f32 = 0.12
+fn Scene.pose(mut s: Scene) {
+    let .Some(m) = s.model else { return }
+    let st = if s.legs.len() == 0 { stance(m, Clip.empty(), 0.0) } else {
+        let n: u64 = 0
+        for i in 0..s.legs.len() { if s.time >= s.legs[i].from { n = i } }
+        let now = s.leg_stance(m, n, s.time)
+        let since = s.time - s.legs[n].from
+        if s.time > s.clip.length && s.rest.length > 0.0 {
+            // The spell goes on without the champion, who settles back into standing.
+            let past = s.time - s.clip.length
+            now.toward(stance(m, s.rest, std.f32.rem_euclid(past, s.rest.length)), (past / 0.25).min(1.0), [])
+            now
+        } else if n > 0 && since < EASE && s.legs[n - 1].clip != s.legs[n].clip {
+            let was = s.leg_stance(m, n - 1, s.legs[n].from)
+            was.toward(now, since / EASE, [])
+            was
+        } else { now }
+    }
+    raise(m, st, s.time, s.snaps, scaled(s.size), mut s.world, mut s.rows)
+}
+
+/// How far the current pose carries the body from where its mesh was modelled.
+pub fn Scene.drift(s: Scene) -> V3 {
+    let .Some(m) = s.model else { return ZERO }
+    if s.world.len() == 0 || s.world.len() != m.joints.len() { return ZERO }
+    let world: Vec<M34> = []
+    let rows: Vec<f32> = []
+    raise(m, stance(m, Clip.empty(), 0.0), 0.0, [], scaled(s.size), mut world, mut rows)
+    let sum = ZERO
+    for i in 0..world.len() { sum = sum.add(s.world[i].origin()).minus(world[i].origin()) }
+    sum.scale(1.0 / world.len().to_f32())
+}
+
+// ---- Which ability an animation belongs to ----
+
+/// The number after "spell", as an ability from 0; -1 without one.
+fn number_of(n: str) -> i32 {
+    for i in 0..4u64 { if n.contains("spell${i + 1}") { return i.to_i32() } }
+    if n.starts_with("ult") || n.contains("_ult") { 3 } else { -1 }
+}
+fn is_passing(n: str) -> bool {
+    for w in ["_to_", "to_", "_torun", "_toidle", "_towalk", "torun", "toidle", "into_", "_run", "2run", "2idle", "2walk", "_walk", "_move", "_moving", "homeguard", "indicator", "layer", "turn", "additive", "fail"] { if n.contains(w) { return true } }
+    n.starts_with("run") || n.starts_with("walk") || n.starts_with("idle")
+}
+fn is_social(n: str) -> bool { for w in ["recall", "dance", "joke", "taunt", "laugh", "emote", "respawn", "death"] { if n.contains(w) { return true } }; false }
+/// Gives every animation its ability: by its name, then by the spell records, then by the clip it is part of.
+fn Scene.read_slots(mut s: Scene) needs { Win } {
+    s.read_casts()
+    // Names count first; the records fill in for abilities whose moves are named otherwise.
+    let named = [false, false, false, false]
+    for m in s.motions { let k = number_of(m.lower); if k >= 0 && !is_passing(m.lower) { named[k.to_u64()] = true } }
+    for i in 0..s.motions.len() {
+        let n = s.motions[i].lower.clone()
+        let slot = spell_slot(n)
+        if slot < 0 && !is_passing(n) { slot = number_of(n) }
+        if slot < 0 && !is_passing(n) { for k in s.marks { if slot < 0 && k.0 == s.motions[i].hash && k.1 < 4 && !named[k.1.to_u64()] && !is_social(n) { slot = k.1 } } }
+        if slot >= 4 && n.contains("spell") && number_of(n) >= 0 { slot = number_of(n) }
+        s.motions[i].slot = slot
+    }
+    for _n in 0..3u64 {
+        for i in 0..s.motions.len() {
+            if s.motions[i].slot < 0 || s.motions[i].how == ONE_CLIP { continue }
+            let slot = s.motions[i].slot
+            for h in s.motions[i].kids.clone() { let k = s.find_motion(h); if k >= 0 { let j = k.to_u64(); if s.motions[j].slot < 0 && !is_passing(s.motions[j].lower) { s.motions[j].slot = slot } } }
+        }
+    }
+    // Effects hung on a whole sequence also belong to its pieces, for when one is played alone.
+    for i in 0..s.motions.len() {
+        if s.motions[i].how != IN_ORDER || s.motions[i].cues.len() == 0 { continue }
+        let list = s.motions[i].cues.clone()
+        for h in s.motions[i].kids.clone() {
+            let k = s.find_motion(h)
+            if k < 0 { continue }
+            let j = k.to_u64()
+            if s.motions[j].cues.len() > 0 || s.motions[j].how != ONE_CLIP || part_word(last_word(s.motions[j].lower)) == 3 { continue }
+            for q in list { s.motions[j].cues.push(Cue { from: 0.0, lent: true, ..q }) }
+        }
+    }
+}
+fn last_word(n: str) -> str { let w = n.split("_"); w[w.len() - 1].clone() }
+/// What a word in a name says: 1 before the hold, 2 the hold, 3 after it.
+fn part_word(w: str) -> u8 {
+    match w {
+        "windup" | "wndup" | "in" | "intro" | "start" | "enter" | "charge" | "precast" | "begin" | "prep" => 1
+        "loop" | "hold" | "channel" | "idle" | "mid" => 2
+        "out" | "end" | "exit" | "winddown" | "release" | "fire" | "leadout" | "finish" | "recover" | "stop" | "land" | "landing" => 3
+        _ => 0
+    }
+}
+/// An aim or turn in degrees, such as "-90"; there is one clip per angle.
+fn angle_of(w: str) -> Option<f32> {
+    let t = w.replace("neg", "-").replace("pos", "").replace("rgt", "").replace("lft", "-")
+    let v = std.num.parse_f64(t) ?? 10000.0
+    if v == 10000.0 { .None } else if t.starts_with("-") || v == 0.0 || v >= 15.0 { .Some(v.to_f32()) } else { .None }
+}
+
+/// Puts together the ways to play one ability from the animations that belong to it.
+fn Scene.ways_of(s: Scene, slot: i32) -> Vec<Way> {
+    let pool: Vec<u64> = []
+    for i in 0..s.motions.len() { if s.motions[i].slot == slot && !is_passing(s.motions[i].lower) { pool.push(i) } }
+    // Some abilities borrow a move: LeBlanc's R is cast like her Q.
+    if pool.len() == 0 { for k in s.marks { if k.1 != slot { continue }; let n = s.find_motion(k.0); if n >= 0 && !is_social(s.motions[n.to_u64()].lower) && !pool.contains(n.to_u64()) { pool.push(n.to_u64()) } } }
+    // Pieces of a clip that is itself in the pool are played by it; a pick of variants stands for each of them.
+    let gone: Set<u64> = []
+    for i in pool {
+        let how = s.motions[i].how
+        if how == ONE_CLIP { continue }
+        let open = how == ONE_OF || (how == BY_STATE && s.motions[i].state.1.ty != 255)
+        let some = false
+        for h in s.motions[i].kids { let k = s.find_motion(h); if k < 0 { continue }; if open && pool.contains(k.to_u64()) { some = true } else { let _ = gone.insert(k.to_u64()) } }
+        if open && some { let _ = gone.insert(i) }
+    }
+    let groups: Vec<(str, Vec<Named>)> = []
+    for i in pool {
+        if gone.contains(i) { continue }
+        let n = s.motions[i].lower.clone()
+        let tail = n.clone()
+        for w in ["spell1", "spell2", "spell3", "spell4", "ult"] { if n.contains(w) { let p = n.split(w); tail = p[p.len() - 1].clone(); break } }
+        let role: u8 = 0
+        // What stands before "spell" tells weapons and stances apart: "a_spell1", "ranged_spell1".
+        let name = ""
+        for w in ["spell1", "spell2", "spell3", "spell4"] { if n.contains(w) { let p = n.split(w); name = p[0].replace("_", " ").trim().clone(); break } }
+        let skip = false
+        for w in tail.split("_") {
+            if w.len() == 0 || w == "cast" || w == "base" || w == "01" || w == "1" { continue }
+            let r = part_word(w)
+            if r != 0 { if role != 3 { role = r }; continue }
+            if angle_of(w) is .Some(a) { if a != 0.0 { skip = true }; continue }
+            if w == "lower" || w == "upper" || w == "upb" || w == "upperbody" { skip = true }
+            if name.len() > 0 { name.push(" ") }
+            name.push(w)
+        }
+        if skip { continue }
+        if n.starts_with("0x") { name = "" }
+        let found = false
+        for g in mut groups { if g.0 == name { g.1.push(Named { name: n.clone(), at: i, role }); found = true } }
+        if !found { groups.push((name.clone(), [Named { name: n.clone(), at: i, role }])) }
+    }
+    let main: Vec<u32> = []
+    for k in s.marks { if k.1 == slot { main.push(k.0) } }
+    let out: Vec<(u64, Way)> = []
+    for g in groups {
+        let parts: Vec<(u64, u8)> = []
+        let has = [false, false, false, false]
+        for b in g.1 { has[b.role.to_u64()] = true }
+        // Without a start or a move of its own, an end is no way to play the spell.
+        if !has[0] && !has[1] && !has[2] { continue }
+        let order: Vec<u8> = if has[1] { [1, 2, 0, 3] } else { [0, 2, 3] }
+        for r in order { let one = false; for b in g.1 { if b.role == r && !one { one = true; parts.push((b.at, r)) } } }
+        // A sequence already brings its own start and end.
+        for b in g.1 { if b.role == 0 && s.motions[b.at].how == IN_ORDER { parts = [(b.at, 0)] } }
+        // Attacks made while a spell runs come after the spell itself.
+        let rank: u64 = 100 + g.0.len() + (if g.0.contains("attack") { 100 } else { 0 })
+        for p in parts { for i in 0..main.len() { if s.motions[p.0].hash == main[i] { rank = std.num.min(rank, i + 1) } } }
+        if g.0.len() == 0 { rank = 0 }
+        out.push((rank, Way { name: g.0.clone(), parts: move parts }))
+    }
+    out.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.name.cmp(b.1.name) } }
+    let ways: Vec<Way> = []
+    for w in out { if ways.len() < 9 { ways.push(w.1.clone()) } }
+    ways
+}
+/// Ties each effect to its ability: by its name, or by what the game's records and animations start.
+fn Scene.read_effect_slots(mut s: Scene) {
+    let known: Map<u32, i32> = Map.new()
+    for c in s.casts { for h in [c.missile, c.hit] { if h != 0 && c.slot < 4 { let _ = known.insert(s.keys.lookup(h) ?? h, c.slot) } } }
+    for m in s.motions { if m.slot >= 0 && m.slot < 4 { for q in m.cues { let _ = known.insert(s.keys.lookup(q.effect) ?? q.effect, m.slot) } } }
+    for e in mut s.effects {
+        let words = e.lower.split("_")
+        for i in 1..std.num.max(words.len(), 1) {
+            if i > 3 { break }
+            let w = words[i].clone()
+            // "q2" is a later stage of "q".
+            if w.len() == 2 { let b: [u8] = w; if b[1] >= '0' && b[1] <= '9' { w = w[0..1].clone() } }
+            if w == "q" { e.slot = 0 } else if w == "w" { e.slot = 1 } else if w == "e" { e.slot = 2 } else if w == "r" || w == "ult" { e.slot = 3 } else if w == "p" || w == "passive" { e.slot = PASSIVE }
+            if e.slot >= 0 { break }
+        }
+        if e.slot < 0 { e.slot = known.lookup(e.hash) ?? -1 }
+    }
+}
+/// The buttons: Q W E R, and the passive when it has effects of its own.
+fn Scene.read_skills(mut s: Scene) {
+    s.skills.clear()
+    s.read_effect_slots()
+    for slot in [0i32, 1, 2, 3, PASSIVE] {
+        let k: i32 = slot
+        let ways = if k == PASSIVE { [] } else { s.ways_of(k) }
+        // A spell without a move of its own is cast while standing.
+        if ways.len() == 0 { if s.cast_effects(k, 1, "").len() == 0 { continue }; ways.push(Way { name: "", parts: [] }) }
+        s.skills.push(Skill { slot: k, ways: move ways })
+    }
+}
+/// Plays an ability from start to end: the button at `i`, its variant `way`.
+pub fn Scene.play_skill(mut s: Scene, i: u64, way: u64) needs { Win } {
+    if i >= s.skills.len() { return }
+    let slot = s.skills[i].slot
+    let parts = s.skills[i].ways[way % s.skills[i].ways.len()].parts.clone()
+    if s.solo >= 0 { s.systems.clear(); s.solo = -1; s.start() }
+    s.skill = i.to_i32()
+    s.way = way % s.skills[i].ways.len()
+    s.motion = if parts.len() > 0 { parts[0].0.to_i32() } else { s.rest_at }
+    if parts.len() == 0 && s.rest_at >= 0 { parts.push((s.rest_at.to_u64(), 4)) }
+    s.playing = true
+    s.perform(slot, parts)
+}
+pub fn Scene.play(mut s: Scene, i: i32) needs { Win } {
+    s.motion = i
+    s.skill = -1
+    s.way = 0
+    if i >= 0 && i.to_u64() < s.motions.len() { let slot = s.motions[i.to_u64()].slot; s.perform(slot, [(i.to_u64(), 0)]) } else { s.perform(-1, []) }
+}
+fn Scene.perform(mut s: Scene, slot: i32, parts: Vec<(u64, u8)>) needs { Win } {
+    s.slot = slot
+    s.time = 0.0
+    // A newly chosen animation starts clean; only the loop lets the last round fade.
+    s.systems.retain { q => q.tag != 1 }
+    // Forms that belong to the ability come first: they can decide which clip plays.
+    s.settle()
+    s.line_up(parts)
+    s.stage()
+    if s.tail > 0.0 && s.rest.length <= 0.0 && s.rest_at >= 0 { let n = s.leaf(s.rest_at.to_u64()); if n >= 0 { s.rest = s.load_clip(n.to_u64()) } }
+    s.pose()
+    s.settle()
+    s.cues(-1.0, 0.0)
+    s.dirty = true
+}

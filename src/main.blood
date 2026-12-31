@@ -45,7 +45,7 @@ fn use_mod(mut u: Ui, mut s: Scene, path: str, name: str) needs { Win } {
     if s.over is .Some(q) { for t in q.skipped { u.trouble.push(if u.english { "Not shown: $t." } else { "Non affich\u{e9} : $t." }) } }
     // Animations are read one by one later, so the absent ones are looked for now.
     let gone: u64 = 0
-    for i in 0..s.motions.len() { let f = s.motions[i].file; if !s.has(f) { gone += 1 } }
+    for i in 0..s.motions.len() { let f = s.motions[i].file; if f != 0 && !s.has(f) { gone += 1 } }
     if gone > 0 { u.trouble.push(if u.english { "$gone of ${s.motions.len()} animations are missing from the mod and from the game." } else { "$gone animations sur ${s.motions.len()} manquent dans le mod et dans le jeu." }) }
     if s.over is .Some(_) { if s.used.len() == 0 && !(s.model is .None) { u.trouble.push(if u.english { "Nothing in this mod changes the champion's look here." } else { "Rien dans ce mod ne change l'apparence du champion ici." }) } }
 }
@@ -146,8 +146,9 @@ fn act(mut u: Ui, mut s: Scene, a: Act) needs { Win } {
         .Champ(i) => { u.open = if u.open == i.to_i32() { -1 } else { i.to_i32() }; u.filter() }
         .Skin(id) => { let b = u.body.clone(); if u.skin / 1000 == id / 1000 { select(mut u, mut s, id, b) } else { select(mut u, mut s, id, "") } }
         .Tab(i) => { u.tab = i; u.right = 0.0 }
+        .Cast(i) => { let next = if s.skill == i.to_i32() && s.solo < 0 { s.way + 1 } else { 0 }; s.play_skill(i.to_u64(), next) }
         .Item(i) => pick(mut u, mut s, i)
-        .Play => { s.playing = !s.playing; if s.playing && !s.repeat && s.time >= s.length() { let m = s.motion; s.play(m) } }
+        .Play => { s.playing = !s.playing; if s.playing && !s.repeat && s.time >= s.length() { if s.skill >= 0 { let k = s.skill.to_u64(); let n = s.way; s.play_skill(k, n) } else { let m = s.motion; s.play(m) } } }
         .Speed => s.speed = if s.speed == 1.0 { 1.5 } else if s.speed == 1.5 { 2.0 } else if s.speed == 2.0 { 0.25 } else if s.speed == 0.25 { 0.5 } else { 1.0 }
         .Repeat => s.repeat = !s.repeat
         .Effects => { s.show_fx = !s.show_fx; let t = s.time; s.seek(t) }
@@ -299,6 +300,7 @@ fn check_mods(mut u: Ui, mut s: Scene, only: str) -> str needs { Win } {
         let bad: u64 = 0
         for m in 0..s.motions.len() {
             let f = s.motions[m].file
+            if f == 0 { continue }
             let d = s.fetch(f) catch { Bad { why } => { bad += 1; out.push("    animation ${s.motions[m].name}: $why\n"); continue } }
             let c = load_anm(d) catch { Bad { why } => { bad += 1; out.push("    animation ${s.motions[m].name}: $why\n"); continue } }
             if c.length <= 0.0 { bad += 1 }
@@ -379,12 +381,14 @@ fn run() -> u8 needs { Win, std.sys.Env, std.sys.Fs } {
     let clip = std.text.ascii_lower_str(arg("--anim"))
     if clip == "rest" { s.play(-1) }
     if clip.len() > 0 { for i in 0..s.motions.len() { if s.motions[i].lower == clip { s.play(i.to_i32()); break } } }
+    let cast = std.text.ascii_lower_str(arg("--cast"))
+    if cast.len() > 0 { let way = std.num.parse_u64(cast[1..cast.len()]) ?? 1; for i in 0..s.skills.len() { if cast.starts_with(std.text.ascii_lower_str(letter_of(s.skills[i].slot))) { s.play_skill(i, std.num.max(way, 1) - 1); break } } }
     let part = std.text.ascii_lower_str(arg("--hide"))
     if part.len() > 0 { let n: Vec<str> = part.split(","); let at: Vec<u64> = []; if s.model is .Some(m) { for i in 0..m.parts.len() { if n.contains(std.text.ascii_lower_str(m.parts[i].name)) { at.push(i) } } }; for i in at { s.set_part(i, false) } }
     let form = std.text.ascii_lower_str(arg("--form"))
     if form.len() > 0 { u.tab = 3; for i in 0..s.forms.len() { if std.text.ascii_lower_str(s.forms[i].name) == form { s.switch_form(i) } } }
     let list = arg("--list")
-    if list.len() > 0 { let out = ""; for f in s.forms { out.push("${f.name} x${f.stacks.to_u32()} on=${f.on}\n") }; for i in 0..s.mats.len() { if s.mats[i].real is .None { out.push("imitated ${s.name_of(s.mat_src[i].0)}: ${s.why_not(s.mat_src[i].0)}\n") } }; if s.model is .Some(x) { for p in x.parts { if s.shown(p) { out.push("part ${p.name} mat ${p.mat}\n") } } }; for a in s.auras { out.push("aura on=${a.on} effects=${a.effects.len()} show=${a.show.len()} hide=${a.hide.len()}\n") }; for m in 0..s.motions.len() { if spell_slot(s.motions[m].lower) >= 0 { s.play(m.to_i32()); out.push("spell ${s.motions[m].name} ${time_text(s.clip.length)}+${time_text(s.tail)}:"); for a in s.acts { let n = ""; for e in s.effects { if e.hash == a.effect { n = e.name.clone() } }; out.push(" $n@${time_text(a.at)}") }; out.push("\n") } }; std.sys.write_text(list, out) catch { _ => () }; return 0 }
+    if list.len() > 0 { let out = ""; for f in s.forms { out.push("${f.name} x${f.stacks.to_u32()} on=${f.on}\n") }; for i in 0..s.mats.len() { if s.mats[i].real is .None { out.push("imitated ${s.name_of(s.mat_src[i].0)}: ${s.why_not(s.mat_src[i].0)}\n") } }; if s.model is .Some(x) { for p in x.parts { if s.shown(p) { out.push("part ${p.name} mat ${p.mat}\n") } } }; for a in s.auras { out.push("aura on=${a.on} effects=${a.effects.len()} show=${a.show.len()} hide=${a.hide.len()}\n") }; for m in 0..s.motions.len() { if s.motions[m].slot >= 0 && !is_passing(s.motions[m].lower) { s.play(m.to_i32()); out.push("spell ${s.motions[m].name} ${time_text(s.clip.length)}+${time_text(s.tail)}:"); for a in s.acts { let n = ""; for e in s.effects { if e.hash == a.effect { n = e.name.clone() } }; out.push(" $n@${time_text(a.at)}") }; out.push("\n") } }; for k in 0..s.skills.len() { for w in 0..s.skills[k].ways.len() { s.play_skill(k, w); out.push("cast ${letter_of(s.skills[k].slot)}${w + 1} (${s.skills[k].ways[w].name}) ${time_text(s.clip.length)}+${time_text(s.tail)} hold ${time_text(s.held)} release ${time_text(s.release)}:"); for q in s.skills[k].ways[w].parts { out.push(" [${s.motions[q.0].name}]") }; out.push(" events ${s.line.len()} launches"); for a in s.acts { let n = ""; for e in s.effects { if e.hash == a.effect { n = e.name.clone() } }; out.push(" $n@${time_text(a.at)}") }; out.push("\n") } }; std.sys.write_text(list, out) catch { _ => () }; return 0 }
     let effect = std.text.ascii_lower_str(arg("--fx"))
     if effect.len() > 0 { u.tab = 1; for i in 0..s.effects.len() { if s.effects[i].lower == effect { s.solo_effect(i.to_i32()); break } } }
     let turn = std.num.parse_f64(arg("--yaw")) ?? 0.35

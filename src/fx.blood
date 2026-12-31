@@ -93,6 +93,8 @@ pub struct Bit {
     life: f32
     pos: V3
     origin: V3
+    /// The frame its picture or mesh turns with; `basis` is the one it moves in.
+    stand: M34
     basis: M34
     vel: V3
     acc: V3
@@ -143,6 +145,9 @@ pub struct Emitter {
     single: bool
     local: bool
     face_local: bool
+    /// A beam made of a mesh that lies along its X axis between these two, and is stretched over the whole way.
+    strung: bool
+    ends: (f32, f32)
     directed: bool
     uniform: bool
     cull: bool
@@ -365,7 +370,7 @@ pub fn read_emitter(d: [u8], st: u64, order: u32) -> Emitter {
         rate: curve(d, st, "rate", splat(1.0)), life: curve(d, st, "particleLifetime", splat(1.0))
         span: get_num(d, st, "lifetime", -1.0), delay: get_num(d, st, "timeBeforeFirstEmission", 0.0)
         period: get_num(d, st, "period", 0.0), active: get_num(d, st, "timeActiveDuringPeriod", 0.0)
-        single: flag(d, st, "isSingleParticle"), local: get_num(d, st, "isLocalOrientation", 1.0) != 0.0, face_local: flag(d, st, "particleIsLocalOrientation")
+        single: flag(d, st, "isSingleParticle"), local: get_num(d, st, "isLocalOrientation", 1.0) != 0.0, face_local: flag(d, st, "particleIsLocalOrientation"), strung: false, ends: (0.0, 1.0)
         directed: flag(d, st, "isDirectionOriented"), uniform: flag(d, st, "isUniformScale") || ls != 0, cull: !flag(d, st, "disableBackfaceCull")
         flip: v3(if flag(d, st, "TextureFlipU") { -1.0 } else { 1.0 }, if flag(d, st, "TextureFlipV") { -1.0 } else { 1.0 }, 0.0)
         birth_color: curve(d, st, "birthColor", WHITE), color: curve(d, st, "Color", WHITE)
@@ -475,7 +480,7 @@ fn Emitter.birth(e: Emitter, root: M34, t: f32, mut r: Rand) -> Bit {
     let sb = e.uv_scroll_b.roll(t, mut r)
     Bit {
         age: 0.0, life: if life < 0.0 { 1000000.0 } else { life.max(0.01) }
-        pos: basis.dir(off.add(place)), origin: root.origin(), basis, vel: basis.dir(vel), acc: basis.dir(acc.add(e.push)), drag: e.drag.roll(t, mut r).xyz()
+        pos: basis.dir(off.add(place)), origin: root.origin(), basis, stand: if e.face_local { root.rigid(ZERO) } else { basis }, vel: basis.dir(vel), acc: basis.dir(acc.add(e.push)), drag: e.drag.roll(t, mut r).xyz()
         rot: e.birth_rot.roll(t, mut r).xyz(), spin: e.spin.roll(t, mut r).xyz(), orbit: e.orbit.roll(t, mut r).xyz(), size, color: e.birth_color.roll(t, mut r)
         uv: v4(uv.x, uv.y, ub.x, ub.y), scroll: v4(sa.x, sa.y, sb.x, sb.y), turn: e.turn.roll(t, mut r).x, id: r.s, turn_b: e.turn_b.roll(t, mut r).x, turn_b_rate: e.turn_b_rate.roll(t, mut r).x, spin_up: e.spin_up.roll(t, mut r).xyz(), freed: -1.0, turn_rate: e.uv_turn.roll(t, mut r).x
         frame: start, frame_rate: e.frame_rate.roll(t, mut r).x, rand: r.next(), weight: e.bind.at(t).x, pal: e.pal_sel.at(0.0).x
@@ -524,7 +529,8 @@ pub fn System.step(mut s: System, dt: f32, mut r: Rand, mut kids: Vec<Kid>) {
             if e.uv_life.set { let k = e.uv_life.at(u); b.uv.x += k.x * dt; b.uv.y += k.y * dt }
             if e.uv_life_b.set { let k = e.uv_life_b.at(u); b.uv.z += k.x * dt; b.uv.w += k.y * dt }
             b.turn_b += (b.turn_b_rate + e.turn_b_life.at(u).x) * dt
-            if b.orbit.dot(b.orbit) > 0.0 { b.pos = euler(b.orbit.scale(dt * 57.29578)).dir(b.pos) }
+            // The orbit's axis belongs to the emitter: a tornado's circles lie flat although its missile is tilted.
+            if b.orbit.dot(b.orbit) > 0.0 { b.pos = about(b.basis.dir(b.orbit).unit(), b.orbit.length() * dt * 57.29578).dir(b.pos) }
             // The curve is a turning speed in radians, on top of the one it was born with in degrees.
             b.rot = b.rot.add(b.spin.scale(dt)).add(e.rot.at(u).xyz().scale(dt * 57.29578))
             b.uv = v4(b.uv.x + b.scroll.x * dt, b.uv.y + b.scroll.y * dt, b.uv.z + b.scroll.z * dt, b.uv.w + b.scroll.w * dt)
@@ -532,6 +538,7 @@ pub fn System.step(mut s: System, dt: f32, mut r: Rand, mut kids: Vec<Kid>) {
             b.frame += b.frame_rate * dt
             b.origin = b.origin.mix(root.origin(), if b.weight >= 1.0 { 1.0 } else { 0.0 })
             if e.shape == .Body || (b.weight >= 1.0 && e.local) { b.basis = root.rigid(ZERO) }
+            if e.face_local && b.weight >= 1.0 { b.stand = root.rigid(ZERO) } else if e.local { b.stand = b.basis }
             e.bits[i] = b
         }
         if e.child_on_death && s.depth < 3 { for b in e.bits { if b.age >= b.life && kids.len() < 64 { for k in e.children { kids.push(Kid { hash: k.0, bone: k.1, root: b.basis.rigid(b.origin.add(b.pos)), depth: s.depth + 1, sys: 0, bit: 0 }) } } } }
@@ -561,6 +568,20 @@ pub fn System.step(mut s: System, dt: f32, mut r: Rand, mut kids: Vec<Kid>) {
         }
         if e.shape == .Trail { trail_step(mut e, root, dt, open) }
     }
+}
+/// Where a beam starts, and how far and which way it goes.
+fn System.beam(s: System, e: Emitter, b: Bit) -> (V3, V3) {
+    let from = b.origin.add(b.pos).add(b.basis.dir(e.beam_from))
+    let to = if s.aim != -1 { s.target.origin().add(s.target.rigid(ZERO).dir(e.beam_end)).add(b.pos).minus(from) } else { b.basis.dir(e.beam_to.minus(e.beam_from)) }
+    (from, to)
+}
+pub fn System.beam_frame(s: System, e: Emitter, b: Bit, size: V3) -> M34 {
+    let (from, to) = s.beam(e, b)
+    let x = to.unit()
+    let side = x.cross(if x.y.abs() > 0.99 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }).unit()
+    let wide = (e.ends.1 - e.ends.0).max(0.001)
+    let along = to.scale(1.0 / wide)
+    from_axes(along, side.cross(x).scale(size.y), side.scale(size.z), from.minus(along.scale(e.ends.0)))
 }
 /// Trails remember where the emitter has been and draw a ribbon through it.
 fn trail_step(mut e: Emitter, root: M34, dt: f32, open: bool) {
@@ -659,7 +680,7 @@ pub fn System.build(s: System, index: u32, eye: Eye, mut v: Vec<f32>, mut out: V
         for i in 0..e.bits.len() {
             let b = e.bits[i]
             let u = b.age / b.life
-            if e.shape == .Solid || e.shape == .Body { out.push(Draw { pass: e.pass, sys: index, em: k.to_u32(), first: 0, count: 0, bit: i.to_u32() }); continue }
+            if e.shape == .Solid || e.shape == .Body || e.strung { out.push(Draw { pass: e.pass, sys: index, em: k.to_u32(), first: 0, count: 0, bit: i.to_u32() }); continue }
             let m = e.frame_of(b, u)
             let size = e.size_of(b, u)
             let c = e.color_of(b, u)
@@ -685,9 +706,7 @@ pub fn System.build(s: System, index: u32, eye: Eye, mut v: Vec<f32>, mut out: V
             let last: f32 = 0.0
             if e.shape == .Beam {
                 base = 0.0
-                let from = p.add(b.basis.dir(e.beam_from))
-                let to = b.basis.dir(e.beam_to.minus(e.beam_from))
-                if s.aim != -1 { to = s.target.origin().add(s.target.rigid(ZERO).dir(e.beam_end)).add(b.pos).minus(from) }
+                let (from, to) = s.beam(e, b)
                 p = from
                 y = to.unit()
                 x = y.cross(eye.pos.minus(p)).unit()
@@ -741,7 +760,7 @@ pub fn Emitter.size_of(e: Emitter, b: Bit, u: f32) -> V3 {
     b.size.times(k)
 }
 pub fn Emitter.frame_of(e: Emitter, b: Bit, u: f32) -> M34 {
-    let base = b.basis
+    let base = b.stand
     if e.directed && b.vel.length() > 0.1 {
         let z = b.vel.unit()
         let up = if z.y.abs() > 0.99 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }

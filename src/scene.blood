@@ -1,9 +1,27 @@
 namespace vitrine
 
-pub struct Cue { effect: u32, bone: u32, aim: u32, from: f32, until: f32, kill: bool }
+pub struct Cue { effect: u32, bone: u32, aim: u32, from: f32, until: f32, kill: bool, lent: bool }
 pub struct Peek { show: Vec<u32>, hide: Vec<u32>, from: f32, until: f32 }
-pub struct Motion { hash: u32, name: str, lower: str, file: u64, cues: Vec<Cue>, peeks: Vec<Peek>, snaps: Vec<Snap> }
-pub struct Effect { hash: u32, name: str, lower: str, obj: Obj, bone: u32, aim: u32 }
+pub struct Motion {
+    hash: u32
+    name: str
+    lower: str
+    file: u64
+    cues: Vec<Cue>
+    peeks: Vec<Peek>
+    snaps: Vec<Snap>
+    /// How it is made of other clips: which, by what values, and the state that decides.
+    how: u8
+    kids: Vec<u32>
+    vals: Vec<f32>
+    want: f32
+    nearest: bool
+    state: (u64, Val)
+    mask: u32
+    /// The ability it belongs to: 0 to 3 for Q W E R, 4 basic attack, 5 critical, -1 none.
+    slot: i32
+}
+pub struct Effect { hash: u32, name: str, lower: str, obj: Obj, bone: u32, aim: u32, slot: i32 }
 
 /// A particle mesh with its own skeleton and animation.
 pub struct Rig { model: Model, clip: Clip }
@@ -25,6 +43,25 @@ pub struct Scene {
     model: Option<Model>
     size: f32
     motions: Vec<Motion>
+    motion_at: Map<u32, u64>
+    /// How much each joint follows a layer, by the mask's name.
+    masks: Vec<(u32, Vec<f32>)>
+    /// Which animation the game's spell records name for which ability.
+    marks: Vec<(u32, i32)>
+    skills: Vec<Skill>
+    /// The button and variant playing, or -1, and the ability on screen either way.
+    skill: i32
+    way: u64
+    slot: i32
+    /// What plays now, laid out in time, when a held spell lets go, and when its hold ends.
+    legs: Vec<Leg>
+    reel: Vec<Clip>
+    line: Vec<Burst>
+    sights: Vec<Peek>
+    snaps: Vec<Snap>
+    release: f32
+    held: f32
+    charged: bool
     effects: Vec<Effect>
     /// Effect keys used by animations, to effect objects.
     keys: Map<u32, u32>
@@ -92,7 +129,7 @@ pub struct Scene {
 
 pub fn Scene.new(root: str) -> Scene {
     Scene {
-        root: root.clone(), wad: .None, over: .None, used: [], lost: [], more: [], more_tried: false, wide: [], wide_tried: false, props: Props.new(), model: .None, size: 1.0, motions: [], effects: [], keys: Map.new(), standing: [], mats: [], shaders: Shaders.new(), floor: true, self_light: 0.0, tags: [], mat_src: [], blank: Map.new(), mood: Mood.new(), forms: [], auras: [], gears: [], born_hidden: [], gear_show: [], gear_hide: [], own_keys: Map.new(), own_standing: [], next_check: 0.0, clock: 0.0, uid: 0, points: Map.new(), rigs: [], rig_at: Map.new(), tex: Map.new(), solids: Map.new()
+        root: root.clone(), wad: .None, over: .None, used: [], lost: [], more: [], more_tried: false, wide: [], wide_tried: false, props: Props.new(), model: .None, size: 1.0, motions: [], motion_at: Map.new(), masks: [], marks: [], skills: [], skill: -1, way: 0, slot: -1, legs: [], reel: [], line: [], sights: [], snaps: [], release: 0.0, held: 0.0, charged: false, effects: [], keys: Map.new(), standing: [], mats: [], shaders: Shaders.new(), floor: true, self_light: 0.0, tags: [], mat_src: [], blank: Map.new(), mood: Mood.new(), forms: [], auras: [], gears: [], born_hidden: [], gear_show: [], gear_hide: [], own_keys: Map.new(), own_standing: [], next_check: 0.0, clock: 0.0, uid: 0, points: Map.new(), rigs: [], rig_at: Map.new(), tex: Map.new(), solids: Map.new()
         clip: Clip.empty(), order: [], shine: (0, 0), shine_c: [], probed: false, motion: -1, body: "", casts: [], casts_read: false, kids: [], acts: [], tail: 0.0, rest: Clip.empty(), rest_at: -1, time: 0.0, playing: true, repeat: true, speed: 1.0, show_fx: true, systems: [], solo: -1, world: [], rows: [], rand: Rand { s: 0x9E37_79B9 }, names: [], extras: [], missing: 0, dirty: true
     }
 }
@@ -258,6 +295,18 @@ pub fn Scene.clear(mut s: Scene) needs { Win } {
     s.keys = Map.new()
     s.props = Props.new()
     s.motions.clear()
+    s.motion_at = Map.new()
+    s.masks.clear()
+    s.marks.clear()
+    s.skills.clear()
+    s.skill = -1
+    s.way = 0
+    s.slot = -1
+    s.legs.clear()
+    s.reel.clear()
+    s.line.clear()
+    s.sights.clear()
+    s.snaps.clear()
     s.casts.clear()
     s.casts_read = false
     s.acts.clear()
@@ -380,16 +429,21 @@ pub fn Scene.load(mut s: Scene, alias: str, body: str, skin: u32) needs { Win } 
         for k in s.motions { for c in k.cues { if bone == 0 && (s.keys.lookup(c.effect) ?? 0) == q.hash { bone = c.bone; aim = c.aim } } }
         for w in s.standing { if bone == 0 && (s.keys.lookup(w.0) ?? w.0) == q.hash { bone = w.1; aim = w.2 } }
         for a in s.auras { for w in a.effects { if bone == 0 && (s.keys.lookup(w.0) ?? w.0) == q.hash { bone = w.1; aim = w.2 } } }
-        s.effects.push(Effect { hash: q.hash, lower: fold(n), name: move n, obj: q, bone, aim })
+        s.effects.push(Effect { hash: q.hash, lower: fold(n), name: move n, obj: q, bone, aim, slot: -1 })
     }
     s.effects.sort_by { a, b => a.lower.cmp(b.lower) }
     if s.gears.len() > 0 { s.wear() } else { s.start() }
     let pick: i32 = -1
-    for want in ["idle1", "idle_base", "idle1_base", "idle"] { for i in 0..s.motions.len() { if pick < 0 && s.motions[i].lower == want { pick = i.to_i32() } } }
-    for i in 0..s.motions.len() { if pick < 0 && s.motions[i].lower.contains("idle1") && !s.motions[i].lower.contains("_to_") { pick = i.to_i32() } }
-    for i in 0..s.motions.len() { if pick < 0 && s.motions[i].lower.contains("idle") { pick = i.to_i32() } }
+    // A plain standing clip first; the combined ones add fidgets.
+    for plain in [true, false] {
+        for want in ["idle1", "idle_base", "idle1_base", "idle"] { for i in 0..s.motions.len() { if pick < 0 && (s.motions[i].how == ONE_CLIP) == plain && s.motions[i].lower == want { pick = i.to_i32() } } }
+        for i in 0..s.motions.len() { if pick < 0 && (s.motions[i].how == ONE_CLIP) == plain && s.motions[i].lower.contains("idle1") && !s.motions[i].lower.contains("_to_") { pick = i.to_i32() } }
+        for i in 0..s.motions.len() { if pick < 0 && (s.motions[i].how == ONE_CLIP) == plain && s.motions[i].lower.contains("idle") { pick = i.to_i32() } }
+    }
     if pick < 0 && s.motions.len() > 0 { pick = 0 }
     s.rest_at = pick
+    s.read_slots()
+    s.read_skills()
     s.play(pick)
 }
 
@@ -461,15 +515,15 @@ fn hashes(d: [u8], v: Val) -> Vec<u32> {
 fn Scene.read_motions(mut s: Scene, link: u32) {
     let o = match s.props.find(link) { .Some(x) => x, .None => match s.props.first(key("AnimationGraphData")) { .Some(x) => x, .None => return } }
     let d = s.props.files[o.file.to_u64()].clone()
-    let atomic = key("AtomicClipData")
     for p in pairs(d, get(d, o.at, "mClipDataMap")) {
-        if sub_class(d, p.1) != atomic { continue }
+        let how = kind_of(sub_class(d, p.1))
         let st = sub(d, p.1)
         let file = file_ref(d, get(d, get_sub(d, st, "mAnimationResourceData"), "mAnimationFilePath"))
-        if file == 0 { continue }
+        if file == 0 && how == ONE_CLIP { continue }
         let h = hash32(d, p.0)
         let name = s.name_of(h)
-        let m = Motion { hash: h, lower: std.text.ascii_lower_str(name), name: move name, file, cues: [], peeks: [], snaps: [] }
+        let m = Motion { hash: h, lower: std.text.ascii_lower_str(name), name: move name, file, cues: [], peeks: [], snaps: [], how, kids: [], vals: [], want: 0.0, nearest: false, state: (0, NONE), mask: hash32(d, get(d, st, "mMaskDataName")), slot: -1 }
+        read_kids(d, st, o.file.to_u64(), mut m)
         for e in pairs(d, get(d, st, "mEventDataMap")) {
             let c = sub_class(d, e.1)
             let q = sub(d, e.1)
@@ -478,15 +532,18 @@ fn Scene.read_motions(mut s: Scene, link: u32) {
             if c == key("ParticleEventData") {
                 let effect = hash32(d, get(d, q, "mEffectKey"))
                 let list = items(d, get(d, q, "mParticleEventDataPairList"))
-                for b in list { m.cues.push(Cue { effect, bone: hash32(d, get(d, sub(d, b), "mBoneName")), aim: hash32(d, get(d, sub(d, b), "mTargetBoneName")), from, until, kill: flag(d, q, "mIsKillEvent") }) }
-                if list.len() == 0 { m.cues.push(Cue { effect, bone: 0, aim: 0, from, until, kill: flag(d, q, "mIsKillEvent") }) }
+                for b in list { m.cues.push(Cue { effect, bone: hash32(d, get(d, sub(d, b), "mBoneName")), aim: hash32(d, get(d, sub(d, b), "mTargetBoneName")), from, until, kill: flag(d, q, "mIsKillEvent"), lent: false }) }
+                if list.len() == 0 { m.cues.push(Cue { effect, bone: 0, aim: 0, from, until, kill: flag(d, q, "mIsKillEvent"), lent: false }) }
             }
             if c == key("SubmeshVisibilityEventData") { m.peeks.push(Peek { show: hashes(d, get(d, q, "mShowSubmeshList")), hide: hashes(d, get(d, q, "mHideSubmeshList")), from, until }) }
             if c == key("JointSnapEventData") { m.snaps.push(Snap { who: hash32(d, get(d, q, "mJointNameToOverride")), to: hash32(d, get(d, q, "mJointNameToSnapTo")), from, until }) }
         }
         s.motions.push(move m)
     }
-    s.motions.sort_by { a, b => a.lower.cmp(b.lower) }
+    // Clips without a known name go last.
+    s.motions.sort_by { a, b => if a.lower.starts_with("0x") != b.lower.starts_with("0x") { if a.lower.starts_with("0x") { .Greater } else { .Less } } else { a.lower.cmp(b.lower) } }
+    for i in 0..s.motions.len() { let _ = s.motion_at.insert(s.motions[i].hash, i) }
+    for p in pairs(d, get(d, o.at, "mMaskDataMap")) { s.masks.push((hash32(d, p.0), floats(d, get(d, sub(d, p.1), "mWeightList")))) }
 }
 
 /// Starts the effects a skin always wears.
@@ -542,6 +599,16 @@ fn Scene.launch(mut s: Scene, hash: u32, root: M34, bone: i32, tag: u32, until: 
                 e.solid_ib = g.1
                 e.solid_n = g.2
                 if g.0 == 0 { continue }
+            }
+            if e.shape == .Beam {
+                let mesh = get_sub(d, get_sub(d, st, "primitive"), "mMesh")
+                let h = file_ref(d, get(d, mesh, "mSimpleMeshName"))
+                let g: (u32, u32, u32) = if h != 0 { s.solid(h) } else { (0, 0, 0) }
+                if g.0 != 0 {
+                    let (lo, hi): (f32, f32) = (1.0e9, -1.0e9)
+                    for q in s.surface(h) { lo = lo.min(q.x); hi = hi.max(q.x) }
+                    if hi > lo { e.strung = true; e.ends = (lo, hi); e.solid = g.0; e.solid_ib = g.1; e.solid_n = g.2 }
+                }
             }
             list.push(move e)
         }
@@ -606,53 +673,17 @@ fn Scene.rig(mut s: Scene, mesh: u64, bones: u64, move_file: u64) -> i32 needs {
 }
 
 /// Switches animation; -1 is the rest pose.
-pub fn Scene.play(mut s: Scene, i: i32) needs { Win } {
-    s.motion = i
-    s.time = 0.0
-    s.clip = Clip.empty()
-    s.drop_tagged()
-    if i >= 0 && i.to_u64() < s.motions.len() {
-        let d = s.fetch(s.motions[i.to_u64()].file) catch { Bad { .. } => [] }
-        let c = load_anm(d) catch { Bad { .. } => Clip.empty() }
-        if s.model is .Some(m) { c.bind(m) }
-        s.clip = move c
-    }
-    s.stage()
-    if s.tail > 0.0 && s.rest.length <= 0.0 && s.rest_at >= 0 {
-        let d = s.fetch(s.motions[s.rest_at.to_u64()].file) catch { Bad { .. } => [] }
-        let c = load_anm(d) catch { Bad { .. } => Clip.empty() }
-        if s.model is .Some(m) { c.bind(m) }
-        s.rest = move c
-    }
-    s.pose()
-    s.settle()
-    s.cues(-1.0, 0.0)
-    s.dirty = true
-}
 fn Scene.drop_tagged(mut s: Scene) { for q in mut s.systems { if q.tag == 1 { q.ending = true } } }
 
 /// Fires the animation's effect events between two moments.
 fn Scene.cues(mut s: Scene, from: f32, to: f32) needs { Win } {
     if s.motion < 0 || !s.show_fx || s.solo >= 0 { return }
-    let fps = s.clip.fps
     let go: Vec<(u32, u32, f32, u32)> = []
-    for c in s.motions[s.motion.to_u64()].cues {
-        let t = (c.from / fps).min((s.clip.length - 0.001).max(0.0))
-        if !c.kill && t > from && t <= to { go.push((c.effect, c.bone, (c.until / fps).min(s.clip.length), c.aim)) }
-    }
+    for c in s.line { if c.at > from && c.at <= to { go.push((c.effect, c.bone, c.until, c.aim)) } }
     for g in go { let h = s.keys.lookup(g.0) ?? g.0; s.spawn(h, g.1, g.3, 1, g.2) }
     for a in s.acts.clone() { if a.at > from && a.at <= to { s.act(a) } }
 }
 
-fn Scene.pose(mut s: Scene) {
-    let .Some(m) = s.model else { return }
-    if s.time > s.clip.length && s.rest.length > 0.0 { pose(m, s.rest, std.f32.rem_euclid(s.time - s.clip.length, s.rest.length), [], scaled(s.size), mut s.world, mut s.rows); return }
-    let snaps: Vec<Snap> = []
-    let frame = s.time * s.clip.fps
-    if s.motion >= 0 { for x in s.motions[s.motion.to_u64()].snaps { snaps.push(Snap { from: x.from / s.clip.fps, until: x.until / s.clip.fps, ..x }) } }
-    pose(m, s.clip, s.time, snaps, scaled(s.size), mut s.world, mut s.rows)
-    let _ = frame
-}
 
 /// Which parts show right now: the skin's own choice, then what the animation changes.
 pub fn Scene.shown(s: Scene, p: Part) -> bool {
@@ -661,10 +692,9 @@ pub fn Scene.shown(s: Scene, p: Part) -> bool {
     if s.gear_show.contains(p.hash) { on = true }
     if s.gear_hide.contains(p.hash) { on = false }
     for a in s.auras { if a.on { if a.show.contains(p.hash) { on = true }; if a.hide.contains(p.hash) { on = false } } }
-    let f = s.time * s.clip.fps
-    if s.motion < 0 || s.time > s.clip.length { return on }
-    for k in s.motions[s.motion.to_u64()].peeks {
-        if f < k.from || f > k.until { continue }
+    if s.time > s.clip.length { return on }
+    for k in s.sights {
+        if s.time < k.from || s.time > k.until { continue }
         if k.show.contains(p.hash) { on = true }
         if k.hide.contains(p.hash) { on = false }
     }
@@ -783,6 +813,8 @@ pub fn Scene.draw(s: Scene, eye: Eye, view: [f32], mut v: Vec<f32>, mut draws: V
         let bit = if w.bit.to_u64() < e.bits.len() { e.bits[w.bit.to_u64()] } else { continue }
         let u = bit.age / bit.life
         let mat = IDENTITY
+        let solid = e.shape == .Solid || e.strung
+        if e.strung { mat = s.systems[w.sys.to_u64()].beam_frame(e, bit, e.size_of(bit, u)) }
         if e.shape == .Solid {
             let f = e.frame_of(bit, u)
             if e.face != 0 { f = toward(f, eye, e.face).then_local(euler(bit.rot)) }
@@ -805,14 +837,14 @@ pub fn Scene.draw(s: Scene, eye: Eye, view: [f32], mut v: Vec<f32>, mut draws: V
         push4(mut c, e.mixer)
         let kind: f32 = match e.blend { 0 => 0.0, 1 | 3 | 6 | 7 | 8 => 1.0, _ => 2.0 }
         push4(mut c, v4((bit.pal + e.pal_v.at(u).x + 0.5) / e.pal_count, e.lift, if e.bend != 0.0 { 1.0 } else { kind }, e.uv_mode))
-        push4(mut c, if e.shape == .Solid || e.shape == .Body { e.rim } else { v4(0.0, 0.0, 0.0, 0.0) })
+        push4(mut c, if solid || e.shape == .Body { e.rim } else { v4(0.0, 0.0, 0.0, 0.0) })
         push4(mut c, v4(bit.turn_b * 0.017_453_29, e.bend, e.soft.x, e.soft.y))
         push4(mut c, e.pal_mix)
-        push4(mut c, v4(e.shine.x, e.shine.y, e.shine.z, if e.shape == .Solid || e.shape == .Body { on(e.cube) } else { 0.0 }))
+        push4(mut c, v4(e.shine.x, e.shine.y, e.shine.z, if solid || e.shape == .Body { on(e.cube) } else { 0.0 }))
         push4(mut c, v4(e.shine2.x, e.shine2.y, e.shine2.z, e.pal_u.at(u).x))
         let blend: u32 = if e.bend != 0.0 { 0 } else { match e.blend { 1 | 3 | 7 => 1, 2 => 3, 6 => 4, 8 => 5, _ => 2 } }
         let depth: u32 = if e.blend == 3 { 0 } else { 1 }
-        let raster: u32 = (if e.bias { 2 } else { 0 }) + (if e.shape == .Solid && e.cull { 1 } else { 0 })
+        let raster: u32 = (if e.bias { 2 } else { 0 }) + (if solid && e.cull { 1 } else { 0 })
         if e.shape == .Solid && e.rig >= 0 {
             let g = s.rigs[e.rig.to_u64()]
             let bones: Vec<M34> = []
@@ -828,10 +860,10 @@ pub fn Scene.draw(s: Scene, eye: Eye, view: [f32], mut v: Vec<f32>, mut draws: V
             for p in m.parts {
                 let pick = if e.parts.len() > 0 { e.parts.contains(p.hash) } else { s.shown(p) }
                 // A layer standing in for a part the skin hides is that part's only surface, so it hides what is behind it.
-                let solid = e.blend == 1 && e.parts.len() > 0 && !s.shown(p)
-                if pick { Win.fx([2, m.vb, m.stride, m.ib, p.first, p.count, e.tex[0], e.tex[1], e.tex[2], e.tex[3], e.tex[4], e.addr[0], e.addr[1], e.addr[2], blend, if solid { 0 } else { depth }, 2, p.base, e.stencil, e.stencil_ref, e.cube], c) }
+                let filled = e.blend == 1 && e.parts.len() > 0 && !s.shown(p)
+                if pick { Win.fx([2, m.vb, m.stride, m.ib, p.first, p.count, e.tex[0], e.tex[1], e.tex[2], e.tex[3], e.tex[4], e.addr[0], e.addr[1], e.addr[2], blend, if filled { 0 } else { depth }, 2, p.base, e.stencil, e.stencil_ref, e.cube], c) }
             }
-        } else if e.shape == .Solid {
+        } else if solid {
             Win.fx([1, e.solid, 36, e.solid_ib, 0, e.solid_n, e.tex[0], e.tex[1], e.tex[2], e.tex[3], e.tex[4], e.addr[0], e.addr[1], e.addr[2], blend, depth, raster, 0, e.stencil, e.stencil_ref, e.cube], c)
         } else {
             Win.fx([0, 0, 64, 0, w.first, w.count, e.tex[0], e.tex[1], e.tex[2], e.tex[3], e.tex[4], e.addr[0], e.addr[1], e.addr[2], blend, depth, raster, 0, e.stencil, e.stencil_ref, e.cube], c)

@@ -3,7 +3,7 @@ namespace vitrine
 // The checker. It runs the app's own code on real skins and keeps a fingerprint of
 // everything each skin puts on screen, so a run names the skins that changed and how.
 
-const PARTS: [str; 12] = ["model", "pictures", "body", "materials", "standing effects", "animations", "forms", "spells", "effects", "names", "messages", "fallback materials"]
+const PARTS: [str; 13] = ["model", "pictures", "body", "materials", "standing effects", "animations", "forms", "spells", "effects", "names", "messages", "fallback materials", "ability buttons"]
 const COUNTS: [str; 10] = ["loaded", "clips", "effects", "failed", "missing", "forms", "real", "imitated", "spells", "staged"]
 
 pub struct Unit { id: u32, body: str, stamp: u64, ms: f32, parts: Vec<u64>, counts: Vec<u64>, notes: Vec<str> }
@@ -32,8 +32,8 @@ fn Scene.level(mut s: Scene) {
 
 fn names_of(s: Scene) -> u64 {
     let h = mix(s.motions.len(), s.effects.len())
-    for m in s.motions { h = mix(mix(mix(mix_s(h, m.name), m.file), m.cues.len()), m.peeks.len()) }
-    for e in s.effects { h = mix(mix(mix(mix_s(h, e.name), e.hash.to_u64()), e.bone.to_u64()), e.aim.to_u64()) }
+    for m in s.motions { h = mix(mix(mix(mix(mix(mix_s(h, m.name), m.file), m.cues.len()), m.peeks.len()), m.how.to_u64() * 100 + m.kids.len()), (m.slot + 1).to_u64()) }
+    for e in s.effects { h = mix(mix(mix(mix(mix_s(h, e.name), e.hash.to_u64()), e.bone.to_u64()), e.aim.to_u64()), (e.slot + 1).to_u64()) }
     for f in s.forms { h = mix(mix(mix_s(h, f.name), f.key.to_u64()), f.slot.to_u64() * 2 + (if f.on { 1 } else { 0 })); h = mix_f(h, [f.stacks]) }
     if s.model is .Some(m) {
         for p in m.parts { h = mix(mix_s(h, p.name), (if p.on { 1 } else { 0 }) + (if p.special { 2 } else { 0 })) }
@@ -80,7 +80,7 @@ fn measure(mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, mut known:
     let rows: Vec<f32> = []
     for i in 0..s.motions.len() {
         let f = s.motions[i].file
-        if !seen.insert(f) { continue }
+        if f == 0 || !seen.insert(f) { continue }
         out.counts[1] += 1
         let k = mix(bones, f)
         if known.clips.lookup(k) is .Some(x) { moves = mix(moves, x.0); if x.1.len() > 0 { out.fault("animation ${s.motions[i].name}: ${x.1}") }; continue }
@@ -117,7 +117,7 @@ fn measure(mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, mut known:
     // Every attack and spell from start to end, with what it launches.
     look = 5
     for m in 0..s.motions.len() {
-        if spell_slot(s.motions[m].lower) < 0 { continue }
+        if s.motions[m].slot < 0 || is_passing(s.motions[m].lower) { continue }
         out.counts[8] += 1
         s.systems.clear()
         s.level()
@@ -132,6 +132,26 @@ fn measure(mut s: Scene, tape: std.sync.Shared<std.sync.Mutex<Seen>>, mut known:
         if x.wrong { out.fault("spell ${s.motions[m].name}: not a number") }
     }
     out.parts[7] = look
+
+    // Each ability button and variant, where it is more than one animation played above.
+    look = 5
+    for k in 0..s.skills.len() {
+        for n in 0..s.skills[k].ways.len() {
+            let w1 = s.skills[k].ways[n].clone()
+            look = mix(mix_s(look, w1.name), (s.skills[k].slot + 1).to_u64())
+            for q in w1.parts { look = mix(mix(look, s.motions[q.0].hash.to_u64()), q.1.to_u64()) }
+            if w1.parts.len() == 1 && s.motions[w1.parts[0].0].slot == s.skills[k].slot && w1.name.len() == 0 { continue }
+            s.systems.clear()
+            s.level()
+            s.play_skill(k, n)
+            let laps = (s.length() * 10.0).to_u64() + 1
+            for t in 0..laps { s.advance(0.1); if t % 4 == 1 { s.draw(front, view, mut v, mut w) } }
+            let x = take(tape)
+            look = mix(look, still(x))
+            if x.wrong { out.fault("ability $k variant $n: not a number") }
+        }
+    }
+    out.parts[12] = look
 
     look = 5
     for e in 0..s.effects.len() {

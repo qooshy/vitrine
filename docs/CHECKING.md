@@ -14,7 +14,7 @@
 ## How it works
 
 - **A stand-in for the graphics card.** The app reaches the screen only through the `Win` service. The checker is the app's source with `check/win.blood` in its place: a Blood layer that draws nothing and hashes all it is given. A picture or mesh gets a handle made from its content, so results don't depend on loading order.
-- **Fingerprints, not counts.** Each skin and each of its bodies has twelve: model, pictures, body, materials, standing effects, animations (every clip at four moments), forms, spells (played to the end), effects, names, messages, and the fallback materials. Every spell and effect starts from the same clock and random seed.
+- **Fingerprints, not counts.** Each skin and each of its bodies has thirteen: model, pictures, body, materials, standing effects, animations (every clip at four moments), forms, spells (played to the end), effects, names, messages, the fallback materials, and the ability buttons. Every spell and effect starts from the same clock and random seed.
 - **A quick set that covers everything seen.** `-Pick` compiles the checker so that every branch of the app's code leaves a mark, adds the kinds of data each skin holds in fields the source mentions, and picks greedily the cheapest skins that together show every trait. Skins that broke in the past are always in, and so are the side panels, the catalogue, the mods in Magnolia's library and damaged copies of one of them.
 - **Workers** take one champion at a time, longest first, at idle priority with one core left free. They pause while a match is on, which is read from the list of running programs; nothing is attached to the game.
 

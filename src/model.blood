@@ -334,12 +334,13 @@ fn Clip.sample(c: Clip, start: u32, count: u32, t: f32, turn: bool) -> V4 {
 @derive(Copy)
 pub struct Snap { who: u32, to: u32, from: f32, until: f32 }
 
-/// Computes every joint's world transform and the matrices the vertex shader needs.
-pub fn pose(m: Model, c: Clip, t: f32, snaps: [Snap], root: M34, mut world: Vec<M34>, mut rows: Vec<f32>) {
-    world.clear()
-    rows.clear()
-    let locals: Vec<M34> = Vec.with_capacity(m.joints.len())
-    for i in 0..m.joints.len() {
+/// Where every joint is, relative to its parent.
+pub struct Stance { pos: Vec<V3>, rot: Vec<V4>, size: Vec<V3> }
+
+pub fn stance(m: Model, c: Clip, t: f32) -> Stance {
+    let n = m.joints.len()
+    let out = Stance { pos: Vec.with_capacity(n), rot: Vec.with_capacity(n), size: Vec.with_capacity(n) }
+    for i in 0..n {
         let j = m.joints[i]
         let pos = j.pos
         let rot = j.rot
@@ -351,7 +352,35 @@ pub fn pose(m: Model, c: Clip, t: f32, snaps: [Snap], root: M34, mut world: Vec<
             if tr.count[1] > 0 { pos = c.sample(tr.start[1], tr.count[1], t, false).xyz() }
             if tr.count[2] > 0 { sz = c.sample(tr.start[2], tr.count[2], t, false).xyz() }
         }
-        let l = trs(pos, rot, sz)
+        out.pos.push(pos)
+        out.rot.push(rot)
+        out.size.push(sz)
+    }
+    out
+}
+/// Moves a stance towards another. `mask` says how much each joint follows; without one, all do.
+pub fn Stance.toward(mut a: Stance, b: Stance, k: f32, mask: [f32]) {
+    for i in 0..a.pos.len() {
+        let w = if mask.len() == 0 { k } else if i < mask.len() { k * mask[i] } else { 0.0 }
+        if w <= 0.0 || i >= b.pos.len() { continue }
+        a.pos[i] = a.pos[i].mix(b.pos[i], w)
+        a.rot[i] = if w >= 1.0 { b.rot[i] } else { nlerp(a.rot[i], b.rot[i], w) }
+        a.size[i] = a.size[i].mix(b.size[i], w)
+    }
+}
+
+/// Computes every joint's world transform and the matrices the vertex shader needs.
+pub fn pose(m: Model, c: Clip, t: f32, snaps: [Snap], root: M34, mut world: Vec<M34>, mut rows: Vec<f32>) {
+    let st = stance(m, c, t)
+    raise(m, st, t, snaps, root, mut world, mut rows)
+}
+pub fn raise(m: Model, st: Stance, t: f32, snaps: [Snap], root: M34, mut world: Vec<M34>, mut rows: Vec<f32>) {
+    world.clear()
+    rows.clear()
+    let locals: Vec<M34> = Vec.with_capacity(m.joints.len())
+    for i in 0..m.joints.len() {
+        let j = m.joints[i]
+        let l = trs(st.pos[i], st.rot[i], st.size[i])
         locals.push(l)
         world.push(if j.parent >= 0 { world[j.parent.to_u64()].then_local(l) } else { root.then_local(l) })
     }

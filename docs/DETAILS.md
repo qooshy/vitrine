@@ -20,7 +20,7 @@ i5-9600K, RTX 4060, 2560x1440 at 240 Hz, patch 16.24, 31 December 2026:
 
 | | |
 |---|---|
-| Exe | one file, about 1.1 MB, no runtime to install |
+| Exe | one file, about 1.2 MB, no runtime to install |
 | Process start to first frame | 0.24 to 0.38 s |
 | Idle, paused or minimised | 0.00% CPU, nothing is drawn |
 | Playing | 2% to 6% of one core |
@@ -33,7 +33,7 @@ Drawing is capped at about 60 frames a second on any display.
 `check\check.ps1` runs the app's own code on every skin without a window; [CHECKING.md](CHECKING.md) explains how. On patch 16.24:
 
 - 9,328 of 9,328 skins and chromas load.
-- 20,401 model loads including extra bodies, 12,653 form switches, 225,553 attack and spell animations, and every animation and effect of each. Two animations are empty in the game's own files, and one skin (11116) names 2 files the game doesn't have.
+- 20,401 model loads including extra bodies, 12,653 form switches, 280,701 attack and spell animations, and every animation and effect of each. Two animations are empty in the game's own files, and one skin (11116) names 2 files the game doesn't have.
 
 That proves files load and effects run, not that each one looks right. About 130 skins and effects were checked by eye, without a side-by-side against the game.
 
@@ -43,11 +43,18 @@ In game, many auras, body parts, textures and colours depend on a condition: the
 
 ## Spells
 
-The game starts most of a spell's effects from its spell code, not from the animation. Vitrine puts them back when you play an attack or spell animation:
+The buttons under the champion play whole abilities. Vitrine builds them for each champion from three sources, in this order: the names of the animations, the champion's spell records, and the animation tree.
+
+- **The tree:** many spells are a sequence (windup, loop, winddown), layers over parts of the body, a pick of variants, or a choice by state. Vitrine plays these as the game does, with a short blend between steps, and includes the effects hung on the whole sequence. A loop is held for about two seconds. The same tree makes the combined animations in the list.
+- **Variants:** animations such as `Spell1_Dash` or `Spell3B` become further clicks on the same button. Turns, runs and one-clip-per-angle versions are left out. The names are Riot's own, so some variants are odd ones.
+- **Charged spells** go off when they are let go, others with the cast.
+- **No animation:** some abilities have none (Garen's W), so the champion stands while the effects play.
+
+The game starts most of a spell's effects from its spell code, not from the animation. Vitrine puts them back when you play an attack or spell:
 
 - The champion's spell records name the missile and hit effect, the cast time, speed and hand it leaves from.
-- The other layers (cast, ground marker, beam, impact, area) are matched by name, such as `Ezreal_Base_R_cas`, one of each kind. That includes what a spell leaves standing, such as Syndra's sphere (`_idle`), and effects without a telling word, such as Mundo's `W_2`.
-- Missiles fly along their own axis. One that has a ground marker, a fixed flight time and no hand to leave from drops from the sky; that rule is a guess.
+- The other layers (cast, ground marker, beam, impact, area) are matched by name, such as `Ezreal_Base_R_cas`, one of each kind. That includes what a spell leaves standing for a while, like Syndra's spheres. A clip's own effects are never doubled.
+- Missiles fly along their own axis, and rings, orbits and meshes turn with them. One that has a ground marker, a fixed flight time and no hand to leave from drops from the sky; that rule is a guess. A beam on a missile leads back to the hand that threw it.
 - The timeline runs on until the last effect ends, with the skin back in its idle pose, and the camera moves ahead to keep it in view.
 
 Layers that coat the target's body are left out, since there is no target. The Effects button turns all of it off.
@@ -108,6 +115,6 @@ It looks for the toolchain in `%USERPROFILE%\.blood` (`toolchain\bin`, `llvm\bin
 | `tools/` | Python scripts behind `names.zst` (clip names, from CommunityDragon's public hash lists, which state no licence) |
 | `tools/icon.ps1` | Draws the icon |
 
-Other options: `--skins FOLDER` (a LeagueSkins collection, for this run only), `--skin ID`, `--body NAME`, `--anim NAME`, `--fx NAME`, `--time S`, `--shot FILE.bmp`, `--mods FILE`, `--bench FILE`.
+Other options: `--skins FOLDER` (a LeagueSkins collection, for this run only), `--skin ID`, `--body NAME`, `--anim NAME`, `--cast Q2` (an ability and variant), `--fx NAME`, `--time S`, `--shot FILE.bmp`, `--mods FILE`, `--bench FILE`.
 
 The file readers were written for this project; no parser code was copied. Vitrine isn't endorsed by Riot Games.

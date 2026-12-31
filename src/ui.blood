@@ -88,7 +88,7 @@ fn Paint.glyph_at(mut p: Paint, g: u64, x: f32, y: f32, c: u32) {
 
 /// What a click on a spot does.
 @derive(Copy, Eq)
-pub enum Act { Nothing, Champ { i: u32 }, Skin { id: u32 }, Tab { i: u32 }, Item { i: u32 }, Play, Scrub, Speed, Repeat, Effects, Backdrop, Language, Reset, Clear, Pack, Where, Source { i: u32 }, Mod { i: u32 }, ModSkin { n: u32 }, Browse }
+pub enum Act { Nothing, Champ { i: u32 }, Skin { id: u32 }, Tab { i: u32 }, Item { i: u32 }, Play, Scrub, Speed, Repeat, Effects, Backdrop, Language, Reset, Clear, Pack, Where, Source { i: u32 }, Mod { i: u32 }, ModSkin { n: u32 }, Browse, Cast { i: u32 } }
 @derive(Copy)
 pub struct Spot { area: Box4, act: Act }
 
@@ -409,7 +409,11 @@ fn Ui.draw_right(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
             if over { p.fill(b, 6.0 * k, HOVER) }
         } else if on { p.fill(b, 6.0 * k, PICK) } else if over { p.fill(b, 6.0 * k, HOVER) }
         let mark = u.tab == 0 && i > 0 && s.motions[i - 1].cues.len() > 0
-        let _ = p.text(1, tx, y + 19.0 * k, b.x + b.w - tx - (if mark { 18.0 * k } else { 6.0 * k }), name, if on { INK } else { DIM })
+        // The ability a row belongs to, at the right.
+        let slot = if u.tab == 0 && i > 0 { s.motions[i - 1].slot } else if u.tab == 1 { s.effects[i].slot } else { -1 }
+        let letter = letter_of(slot)
+        let _ = p.text(1, tx, y + 19.0 * k, b.x + b.w - tx - (if letter.len() > 0 { 36.0 * k } else if mark { 18.0 * k } else { 6.0 * k }), name, if on { INK } else { DIM })
+        if letter.len() > 0 { let _ = p.text(0, b.x + b.w - 30.0 * k, y + 19.0 * k, 20.0 * k, letter, if on { INK } else { FAINT }) }
         // A dot marks animations that carry effects.
         if mark { p.fill(Box4 { x: b.x + b.w - 13.0 * k, y: y + 11.0 * k, w: 6.0 * k, h: 6.0 * k }, 3.0 * k, GOLD) }
     }
@@ -419,6 +423,38 @@ fn Ui.draw_right(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
 
 pub fn Ui.track(_u: Ui, k: f32, w: f32, h: f32) -> Box4 { Box4 { x: (LEFT_W + 72.0) * k, y: h - 40.0 * k, w: (w - (LEFT_W + RIGHT_W + 432.0) * k).max(40.0 * k), h: 16.0 * k } }
 
+fn letter_of(slot: i32) -> str { match slot { 0 => "Q", 1 => "W", 2 => "E", 3 => "R", PASSIVE => "P", _ => "" } }
+
+/// The abilities as square buttons above the timeline. Another click on the same one plays its next variant.
+fn Ui.draw_skills(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
+    if s.skills.len() == 0 { return }
+    let k = p.k
+    let size = 40.0 * k
+    let step = 48.0 * k
+    let wide = s.skills.len().to_f32() * step - 8.0 * k
+    let x = (LEFT_W * k + (w - RIGHT_W * k)) * 0.5 - wide * 0.5
+    let y = h - 112.0 * k
+    for i in 0..s.skills.len() {
+        let b = Box4 { x, y, w: size, h: size }
+        let over = u.spot(b, .Cast(i.to_u32()))
+        let on = s.skill == i.to_i32() && s.solo < 0
+        p.fill(b, 9.0 * k, if on { GOLD } else if over { PICK } else { 0xe030_262a })
+        let ways = s.skills[i].ways.len()
+        let t = letter_of(s.skills[i].slot)
+        let _ = p.text(2, x + (size - p.measure(2, t)) * 0.5, y + (if ways > 1 { 25.0 } else { 27.0 }) * k, size, t, if on { PANEL } else { INK })
+        // One dot per variant, the current one bright.
+        if ways > 1 {
+            let gap = 5.0 * k
+            let dx = x + (size - ways.to_f32() * gap + 2.0 * k) * 0.5
+            for n in 0..ways { p.fill(Box4 { x: dx + n.to_f32() * gap, y: y + 32.0 * k, w: 3.0 * k, h: 3.0 * k }, 1.5 * k, if on { if n == s.way { PANEL } else { 0x6018_1214 } } else { FAINT }) }
+        }
+        x += step
+    }
+    if s.skill >= 0 && s.solo < 0 {
+        let q = s.skills[s.skill.to_u64()].ways[s.way].name.clone()
+        if q.len() > 0 { let _ = p.text(0, x + 2.0 * k, y + 25.0 * k, 160.0 * k, q, DIM) }
+    }
+}
 fn Ui.button(mut u: Ui, mut p: Paint, x: f32, y: f32, label: str, act: Act, on: bool) -> f32 {
     let k = p.k
     let w = p.measure(0, label) + 18.0 * k
@@ -463,6 +499,7 @@ fn Ui.draw_bar(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
     let near = !custom && u.spot(Box4 { x: left + 16.0 * k, y: 60.0 * k, w: pw + 8.0 * k, h: 20.0 * k }, .Where)
     if !custom { let _ = p.text(0, left + 20.0 * k, 74.0 * k, room, place, if near { INK } else { FAINT }) }
     if near { p.fill(Box4 { x: left + 20.0 * k, y: 77.0 * k, w: pw, h: k.max(1.0) }, 0.0, INK) }
+    u.draw_skills(mut p, s, w, h)
     // Bright effects would drown the controls without a strip behind them.
     p.fill(Box4 { x: left + 8.0 * k, y: h - 60.0 * k, w: w - (LEFT_W + RIGHT_W + 16.0) * k, h: 54.0 * k }, 14.0 * k, if u.backdrop == 0 { 0xb018_1214 } else { 0xf018_1214 })
     let play = Box4 { x: left + 18.0 * k, y: h - 50.0 * k, w: 36.0 * k, h: 36.0 * k }
@@ -479,7 +516,7 @@ fn Ui.draw_bar(mut u: Ui, mut p: Paint, s: Scene, w: f32, h: f32) {
     let at = if s.clip.length > 0.0 { s.time / s.length() } else { 0.0 }
     p.fill(Box4 { w: bar.w * at, ..bar }, 2.0 * k, GOLD)
     // Ticks where the animation starts its effects.
-    if s.motion >= 0 && s.clip.length > 0.0 { for c in s.motions[s.motion.to_u64()].cues { if !c.kill { let f = (c.from / s.clip.fps / s.length()).min(1.0); p.fill(Box4 { x: t.x + t.w * f - k, y: t.y - 1.0 * k, w: 2.0 * k, h: 5.0 * k }, 0.0, DIM) } } }
+    if s.length() > 0.0 { for c in s.line { let f = (c.at / s.length()).min(1.0); p.fill(Box4 { x: t.x + t.w * f - k, y: t.y - 1.0 * k, w: 2.0 * k, h: 5.0 * k }, 0.0, DIM) } }
     p.fill(Box4 { x: t.x + t.w * at - 6.0 * k, y: t.y + 2.0 * k, w: 12.0 * k, h: 12.0 * k }, 6.0 * k, INK)
     let _ = p.text(0, t.x + t.w + 12.0 * k, t.y + 12.0 * k, 100.0 * k, "${time_text(s.time)} / ${time_text(s.length())}", DIM)
     let y = h - 46.0 * k
@@ -532,6 +569,9 @@ pub fn Ui.frame_model(mut u: Ui, s: Scene) {
         let c = lo.add(hi).scale(0.5 * s.size)
         let size = hi.minus(lo).scale(s.size)
         u.fit = v3(0.0, c.y, 0.0)
+        // Small companions float well away from where they were modelled.
+        let far = s.drift()
+        if far.length() > size.y * 0.6 { u.fit = u.fit.add(far) }
         u.fit_dist = std.f32.clamp((size.y * 1.5).max(size.x * 0.9).max(size.z * 0.9) * 1.25, 60.0, 4000.0)
         u.look = u.fit
         u.dist = u.fit_dist

@@ -13,6 +13,9 @@ pub enum Role { Cast, Tell, Fly, Beam, Hit, Blast, Area, Worn, Left, Main }
 @derive(Copy)
 pub struct Launch { effect: u32, role: Role, at: f32, until: f32, bone: u32, trip: f32, reach: f32, rise: f32, falls: bool }
 
+/// The passive, after the four abilities, the basic attack and the critical one.
+pub const PASSIVE: i32 = 6
+
 /// 0 to 3 for Q W E R, 4 basic attack, 5 critical; -1 when the animation isn't an attack or spell.
 fn spell_slot(n: str) -> i32 {
     for w in ["_to_", "to_", "idle", "ready", "winddown", "_out", "exit", "recover", "run", "indicator", "layer", "turn", "fail"] { if n.contains(w) { return -1 } }
@@ -36,13 +39,15 @@ fn role_of(t: str) -> Option<Role> {
         "beam" | "laser" => .Some(.Beam)
         "tar" | "hit" => .Some(.Hit)
         "impact" | "explosion" | "explode" | "detonate" | "land" | "nova" | "shockwave" => .Some(.Blast)
-        "aoe" | "zone" | "ground" | "field" | "ring" | "wall" | "trap" => .Some(.Area)
+        "aoe" | "zone" | "ground" | "field" | "ring" | "wall" | "windwall" | "trap" => .Some(.Area)
         "buf" | "buff" | "shield" | "aura" | "avatar" | "body" => .Some(.Worn)
         // What a spell leaves standing: Syndra's spheres, traps, turrets.
         "idle" | "loop" | "sphere" | "orb" | "ball" | "mine" | "totem" | "turret" => .Some(.Left)
         _ => .None
     }
 }
+/// A word without the number at its end.
+fn bare(w: str) -> str { let n = w.len(); let b: [u8] = w; while n > 1 && b[n - 1] >= '0' && b[n - 1] <= '9' { n -= 1 }; w[0..n].clone() }
 /// Effects for others' eyes, special cases and pieces that a parent effect starts itself.
 fn is_side(t: str) -> bool {
     for w in ["enemy", "red", "sound", "sfx", "audio", "minion", "monster", "debuff", "indicator", "ready", "timer", "warning", "range", "ss", "stack", "stackproc", "passive", "mark", "eyeglow", "dummy", "controller", "dialogue", "tether", "emote", "recall", "ally", "killed", "kill", "overlay", "execute", "max", "empowered", "buffed", "blank", "cooldown", "death", "return", "fail", "slow", "stun", "nightmarebot", "doombots", "cameraboundvfx", "recast", "expire", "dissipate", "old", "frenzy", "linger", "cloneswap", "nearest", "test"] { if t == w { return true } }
@@ -51,7 +56,7 @@ fn is_side(t: str) -> bool {
 
 /// Placeholders the game steers or sounds with, which draw nothing worth seeing.
 fn Scene.is_dummy(s: Scene, h: u32) -> bool {
-    for e in s.effects { if e.hash == h { for w in ["dummy", "blank", "controller", "sfx", "sound", "invis", "empty"] { if e.lower.contains(w) { return true } } } }
+    for e in s.effects { if e.hash == h { for w in ["dummy", "blank", "controller", "sfx", "sound", "invis", "empty"] { if e.lower.contains(w) { return true } }; if e.lower.ends_with("_old") { return true } } }
     false
 }
 fn Scene.read_casts(mut s: Scene) needs { Win } {
@@ -99,6 +104,7 @@ fn Scene.read_casts(mut s: Scene) needs { Win } {
         for r in kin { if r.0 == o.hash { slot = r.1 } }
         if slot < 0 { for r in starts { if r.0.len() > 3 && name.starts_with(r.0) { slot = r.1 } } }
         if slot < 0 { continue }
+        for w in ["mAnimationName", "mAnimationLoopName", "mAnimationWinddownName", "mAnimationLeadOutName"] { let n = text(d, get(d, q, w)); if n.len() > 0 && slot < 4 { s.marks.push((key(n), slot)) } }
         let spec = get_sub(d, q, "mMissileSpec")
         let go = get_sub(d, spec, "movementComponent")
         let delay = get_num(d, q, "spellCastTime", 0.0)
@@ -140,35 +146,21 @@ fn Scene.span_of(s: Scene, h: u32) -> (f32, f32) {
     (waits[waits.len() * 3 / 4], end)
 }
 
-/// Decides what the current animation should launch, and when.
-fn Scene.stage(mut s: Scene) needs { Win } {
-    s.acts.clear()
-    s.tail = 0.0
-    if s.motion < 0 || s.clip.length <= 0.0 { return }
-    let n = s.motions[s.motion.to_u64()].lower.clone()
-    let slot = spell_slot(n)
-    if slot < 0 { return }
-    s.read_casts()
-    let turn = turn_of(n)
+/// The effects that belong to an ability: the missile and hit its spell records name, and others by their names.
+fn Scene.cast_effects(s: Scene, slot: i32, turn: u32, way: str) -> Vec<(Role, u32, u64)> {
     let vfx = key("VfxSystemDefinitionData")
-    let main: Option<Cast> = .None
-    let fly: Option<Cast> = .None
     let (missile, hit): (u32, u32) = (0, 0)
     for c in s.casts {
         if c.slot != slot { continue }
-        if main is .None { main = .Some(c.clone()) }
         let a = s.keys.lookup(c.missile) ?? 0
         let b = s.keys.lookup(c.hit) ?? 0
-        if a != 0 && fly is .None && !c.name.contains("return") && !s.is_dummy(a) { if s.props.find(a) is .Some(o) { if o.cls == vfx { missile = a; fly = .Some(c.clone()) } } }
+        if a != 0 && missile == 0 && !c.name.contains("return") && !s.is_dummy(a) { if s.props.find(a) is .Some(o) { if o.cls == vfx { missile = a } } }
         if b != 0 && hit == 0 { if s.props.find(b) is .Some(o) { if o.cls == vfx { hit = b } } }
     }
-    // What the animation already starts by itself isn't launched twice.
-    let had: Vec<u32> = []
-    for c in s.motions[s.motion.to_u64()].cues { had.push(s.keys.lookup(c.effect) ?? c.effect) }
     let best: Vec<(Role, u32, u64)> = []
     if missile != 0 { best.push((.Fly, missile, 0)) }
     if hit != 0 && hit != missile { best.push((.Hit, hit, 0)) }
-    let letter = ["q", "w", "e", "r", "ba", "ba"][slot.to_u64()]
+    let letter = ["q", "w", "e", "r", "ba", "ba", "p"][slot.to_u64()]
     for e in s.effects {
         let words = std.text.ascii_lower_str(e.name).split("_")
         let seen = false
@@ -178,6 +170,7 @@ fn Scene.stage(mut s: Scene) needs { Win } {
         for i in 0..words.len() {
             let w = words[i]
             if w.len() == 0 { continue }
+            if slot == PASSIVE && !seen && w == "passive" { seen = true; continue }
             if is_side(w) { skip = true; break }
             if !seen {
                 if i == 0 { continue }
@@ -190,7 +183,12 @@ fn Scene.stage(mut s: Scene) needs { Win } {
             if role is .Some(.Area) { if w == "gather" || w == "windup" { role = .Some(.Tell); continue }; if w.starts_with("explo") || w == "impact" || w == "detonate" { role = .Some(.Blast); continue }; if w == "idle" || w == "loop" { role = .Some(.Left); continue } }
             // "mis_beam" is a beam that the game happens to launch as a missile.
             if w == "beam" && role is .Some(_) { role = .Some(.Beam); continue }
-            if role is .None { role = role_of(w); if role is .Some(_) { continue } }
+            // What a hit leaves around it is an area, and the green one of a pair is one's own side's.
+            if w == "aoe" && role is .Some(.Hit) { role = .Some(.Area); continue }
+            if w == "green" { continue }
+            if role is .None { role = role_of(bare(w)); if role is .Some(_) { if bare(w).len() < w.len() && !w.ends_with("1") { cost += 1 }; continue } }
+            // The variant's own word fits better than a plain name.
+            if way.len() > 2 && way.contains(w) { continue }
             // Years and numbers tell versions apart, not spells; levels and upgrades are later stages.
             if all_digits(w) { cost += 1; continue }
             cost += if w.starts_with("lv") || w.contains("upgrad") { 14 } else { 10 }
@@ -206,12 +204,39 @@ fn Scene.stage(mut s: Scene) needs { Win } {
         for b in mut best { if b.0 == r { found = true; if cost < b.2 { b.1 = e.hash; b.2 = cost } } }
         if !found { best.push((r, e.hash, cost)) }
     }
+    best
+}
+
+/// Decides what the current animation should launch, and when.
+fn Scene.stage(mut s: Scene) needs { Win } {
+    s.acts.clear()
+    s.tail = 0.0
+    let slot = s.slot
+    if slot < 0 || s.clip.length <= 0.0 { return }
+    let way = if s.skill >= 0 { s.skills[s.skill.to_u64()].ways[s.way].name.clone() } else { "" }
+    let turn = if s.skill >= 0 { turn_of("spell_${s.skills[s.skill.to_u64()].ways[s.way].name.replace(" ", "_")}") } else { turn_of(s.motions[s.motion.to_u64()].lower) }
+    let best = s.cast_effects(slot, turn, way)
     if best.len() == 0 { return }
+    let main: Option<Cast> = .None
+    let fly: Option<Cast> = .None
+    for c in s.casts {
+        if c.slot != slot { continue }
+        if main is .None { main = .Some(c.clone()) }
+        if fly is .None { for b in best { if b.0 == .Fly && b.2 == 0 && (s.keys.lookup(c.missile) ?? 0) == b.1 { fly = .Some(c.clone()) } } }
+    }
+    // What the animation already starts by itself isn't launched twice.
+    let had: Vec<u32> = []
+    for c in s.line { had.push(s.keys.lookup(c.effect) ?? c.effect) }
     let len = s.clip.length
     let delay: f32 = 0.25
     let reach: f32 = 550.0
     if main is .Some(c) { delay = c.delay; if c.range > 0.0 { reach = std.f32.clamp(c.range, 150.0, 550.0) } }
-    delay = std.f32.clamp(delay, 0.05, (len * 0.7).max(0.06))
+    // The first step holds the cast; a held spell goes off when it is let go.
+    delay = std.f32.clamp(delay, 0.05, ((if s.legs.len() > 0 { s.legs[0].length } else { len }) * 0.7).max(0.06))
+    let begun = delay
+    let thrown = false
+    for b in best { if b.0 == .Fly { thrown = true } }
+    if s.charged && s.release > 0.0 && thrown { delay += s.release }
     let bone: u32 = 0
     let trip: f32 = 0.0
     let rise: f32 = 0.0
@@ -235,15 +260,15 @@ fn Scene.stage(mut s: Scene) needs { Win } {
         for a in s.acts { if a.effect == b.1 { twice = true } }
         if twice { continue }
         let (at, life): (f32, f32) = match b.0 {
-            .Cast => (0.0, delay + 0.8)
+            .Cast => (0.0, begun + 0.8)
             .Tell => (delay, trip.max(1.0))
             .Fly => (delay, trip)
             .Beam => (delay, (len - delay).max(0.6))
             .Hit => (land, 0.8)
             .Blast => (land, 1.2)
             .Area => (land, 2.5)
-            .Worn => (delay, (len - delay).max(2.5))
-            .Main => (delay, (len - delay).max(2.5))
+            .Worn => (begun, (if s.held > 0.0 { s.held - begun } else { len - begun }).max(2.5))
+            .Main => (begun, (if s.held > 0.0 { s.held - begun } else { len - begun }).max(2.5))
             .Left => (land, 3.0)
         }
         let own = s.span_of(b.1)
@@ -281,6 +306,8 @@ fn Scene.act(mut s: Scene, a: Launch) needs { Win } {
     if a.role != .Cast && a.role != .Worn && a.role != .Main { s.systems[n].emitters.retain { e => e.shape != .Body } }
     s.systems[n].target = IDENTITY.rigid(chest)
     if a.role != .Fly { return }
+    // What a missile trails on a line, such as Blitzcrank's cable, leads back to the hand that threw it.
+    if !a.falls { s.systems[n].target = IDENTITY.rigid(hand) }
     s.systems[n].trip = a.trip
     s.systems[n].start = if a.falls { spot.add(v3(0.0, 1100.0, -450.0)) } else { from }
     s.systems[n].goal = if a.falls { spot } else { chest }

@@ -214,10 +214,6 @@ pub fn Scene.read_auras(mut s: Scene, d: [u8], file: u64, at: u64, alias: str) {
     if gears == 1 && s.forms[0].stacks == 0.0 { s.forms.retain { f => !f.gear } }
 }
 
-/// The ability an animation belongs to, so its form switches on by itself.
-fn slot_of_clip(n: str) -> u8 {
-    if n.contains("spell1") { 'q' } else if n.contains("spell2") { 'w' } else if n.contains("spell3") { 'e' } else if n.contains("spell4") || n.starts_with("ult") || n.contains("_ult") { 'r' } else { 0 }
-}
 
 /// Works out what is active now. Returns whether buffs, upgrade or animation changed.
 fn Scene.feel(mut s: Scene) -> bool {
@@ -229,7 +225,7 @@ fn Scene.feel(mut s: Scene) -> bool {
     }
     if s.gears.len() > 0 { m.gear = -1.0 }
     m.fraction = if s.clip.length > 0.0 { (s.time / s.clip.length).min(1.0) } else { 0.0 }
-    let slot = slot_of_clip(m.clip_name)
+    let slot: u8 = match s.slot { 0 => 'q', 1 => 'w', 2 => 'e', 3 => 'r', PASSIVE => 'p', _ => 0 }
     for f in s.forms {
         if f.gear { if f.on { m.gear = f.stacks } } else if f.on || (f.slot != 0 && f.slot == slot) { m.buffs.push((f.key, f.stacks)); for k in f.more { m.buffs.push((k, f.stacks)) } }
     }
